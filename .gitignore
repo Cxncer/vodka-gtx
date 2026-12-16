@@ -1,0 +1,19 @@
+# Dependencies and build outputs
+node_modules/
+dist/
+launcher/src-tauri/target/
+launcher/src-tauri/gen/
+*.pdb
+
+# Local runtime files and game binaries
+launcher/vodka.exe
+launcher/vodka.exe.*
+launcher/D3D12/
+launcher/bindings.ini
+launcher-config.json
+launcher-config.json.bak
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db

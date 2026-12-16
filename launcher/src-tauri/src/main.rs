@@ -1,0 +1,227 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod gtx;
+mod runner;
+mod updates;
+
+use std::{
+    path::{Path, PathBuf},
+};
+
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+
+use config::Config;
+use runner::Runner;
+
+#[derive(Clone)]
+struct Launcher {
+    base: PathBuf,
+    runner: Runner,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetStatus {
+    path: String,
+    exists: bool,
+    is_default: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeInfo {
+    root: String,
+    data_dir: String,
+    cache_dir: String,
+    shader_replace: Option<String>,
+    fsr_dir: String,
+    bindings: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveResult {
+    target: TargetStatus,
+    runtime: RuntimeInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Bootstrap {
+    config: Config,
+    config_path: String,
+    version: String,
+    default_core_exe: String,
+    target: TargetStatus,
+    runtime: RuntimeInfo,
+    platform: String,
+    notice: Option<String>,
+}
+
+type Reply<T> = std::result::Result<T, String>;
+
+fn reply<T>(result: anyhow::Result<T>) -> Reply<T> {
+    result.map_err(|error| format!("{error:#}"))
+}
+
+fn base_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("VODKA_GTX_CONFIG_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Load launcher-config.json read-only. On a parse error, fall back to
+/// defaults in memory without touching the file.
+fn load_config(base: &Path) -> (Config, Option<String>) {
+    let path = config::config_path(base);
+    if !path.is_file() {
+        return (config::initial(base), None);
+    }
+    match config::load(base) {
+        Ok(Some(mut loaded)) => {
+            config::cleanup_legacy(&mut loaded);
+            (loaded, None)
+        }
+        Ok(None) => (config::initial(base), None),
+        Err(error) => (
+            config::initial(base),
+            Some(format!(
+                "Could not read launcher-config.json ({error:#}). Using defaults; the file was not changed."
+            )),
+        ),
+    }
+}
+
+fn target_status(config: &Config, base: &Path) -> TargetStatus {
+    let status = config::target_status(config, base);
+    TargetStatus {
+        path: status.path.display().to_string(),
+        exists: status.exists,
+        is_default: status.is_default,
+    }
+}
+
+/// Point `gtx.runtimeDir` at the detected runtime folder (the folder with
+/// SDL3.dll and shader-replace). This corrects a lone exe copy in the launcher
+/// folder. It only changes memory on startup; it is saved to disk only after
+/// the user changes a setting.
+fn normalize_runtime_dir(config: &mut Config, base: &Path) {
+    let target = config::resolve_core_path(config, base);
+    let root = gtx::runtime_root(config, &target, base);
+    if config.gtx.runtime_dir != root {
+        config.gtx.runtime_dir = root;
+    }
+}
+
+fn runtime_info(config: &Config, base: &Path) -> RuntimeInfo {
+    let exe = config::resolve_core_path(config, base);
+    let paths = gtx::runtime_paths(config, &exe, base);
+    RuntimeInfo {
+        root: paths.root.display().to_string(),
+        data_dir: paths.data_dir.display().to_string(),
+        cache_dir: paths.cache_dir.display().to_string(),
+        shader_replace: paths.shader_replace.map(|path| path.display().to_string()),
+        fsr_dir: paths.fsr_dir.display().to_string(),
+        bindings: paths.bindings.map(|path| path.display().to_string()),
+    }
+}
+
+#[tauri::command]
+fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
+    let (mut config, notice) = load_config(&state.base);
+    normalize_runtime_dir(&mut config, &state.base);
+    let target = target_status(&config, &state.base);
+    let runtime = runtime_info(&config, &state.base);
+    Bootstrap {
+        config,
+        config_path: config::config_path(&state.base).display().to_string(),
+        version: updates::CURRENT_VERSION.to_owned(),
+        default_core_exe: config::DEFAULT_CORE_EXE.to_owned(),
+        target,
+        runtime,
+        platform: std::env::consts::OS.to_owned(),
+        notice,
+    }
+}
+
+#[tauri::command]
+fn save_config(state: State<'_, Launcher>, mut config: Config) -> Reply<SaveResult> {
+    reply((|| {
+        normalize_runtime_dir(&mut config, &state.base);
+        config.save(&state.base)?;
+        let target = target_status(&config, &state.base);
+        let runtime = runtime_info(&config, &state.base);
+        Ok(SaveResult { target, runtime })
+    })())
+}
+
+#[tauri::command]
+fn check_path(key: String, path: String) -> Reply<()> {
+    reply(config::check_path(&key, Path::new(&path)))
+}
+
+#[tauri::command]
+fn start_game(app: AppHandle, state: State<'_, Launcher>, mut config: Config) -> Reply<()> {
+    reply((|| {
+        normalize_runtime_dir(&mut config, &state.base);
+        config.validate()?;
+        let exe = config::resolve_core_exe(&config, &state.base)?;
+        let command = gtx::build_play_command(&config, &exe, &state.base)?;
+        state.runner.start(app, command)
+    })())
+}
+
+#[tauri::command]
+fn stop_game(state: State<'_, Launcher>) -> Reply<()> {
+    reply(state.runner.stop())
+}
+
+#[tauri::command]
+async fn check_update(repo: Option<String>) -> Reply<updates::UpdateInfo> {
+    let repo = repo
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| config::DEFAULT_UPDATE_REPO.to_owned());
+    tauri::async_runtime::spawn_blocking(move || reply(updates::check_update(repo.trim())))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Reply<()> {
+    reply(updates::open_url(&url))
+}
+
+#[tauri::command]
+fn open_folder(path: String) -> Reply<()> {
+    reply(updates::open_folder(Path::new(&path)))
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            app.manage(Launcher {
+                base: base_dir(),
+                runner: Runner::default(),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            save_config,
+            check_path,
+            start_game,
+            stop_game,
+            check_update,
+            open_url,
+            open_folder,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Vodka GTX launcher failed to start");
+}
