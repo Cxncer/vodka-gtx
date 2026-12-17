@@ -12,7 +12,7 @@ A lightweight launcher forked from `vodka-nomesh`, tailored for **NVIDIA GTX (Pa
 ## Features & Safety
 
 - Lives independently in `vodka-gtx/` — leaves `vodka-v0.7.6/`, `vodka-legacy/`, game binaries, and existing `launcher-config.json` untouched.
-- Defaults to `vodka.exe.smooth2` (customizable via **Browse…** / **Use default**).
+- Defaults to `vodka.exe.` (customizable via **Browse…** / **Use default**).
 - Forces Frame Generation **Off** (`LARP_FRAME_GENERATION=off`).
 - Hides and disables unsupported RTX/DLSS options (DLSS, MVFG, Ultrawide, Ray Reconstruction, Neural Rendering, Frame Warp). **FSR** remains available as the default.
 - Never writes `launcher-config.json` on startup—saves only when you change a setting.
