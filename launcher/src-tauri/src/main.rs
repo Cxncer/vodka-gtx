@@ -371,6 +371,13 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                // Apply the cropped dog icon explicitly so the window/taskbar icon
+                // matches the rebuilt executable icon.
+                if let Some(icon) = app.default_window_icon() {
+                    let _ = window.set_icon(icon.clone());
+                }
+            }
             app.manage(Launcher {
                 base: base_dir(),
                 runner: Runner::default(),
