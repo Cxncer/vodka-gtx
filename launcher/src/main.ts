@@ -519,7 +519,6 @@ function aboutTabHtml(): string {
             <h2>Game target &amp; paths</h2>
             <p class="card-sub">The launcher runs the selected executable from the runtime folder.</p>
           </div>
-          <button type="button" class="btn-ghost" data-action="browse-exe">Browse…</button>
         </div>
         ${targetBadge()}
         <div class="field-group">
