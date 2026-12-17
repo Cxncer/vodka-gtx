@@ -166,6 +166,8 @@ export interface GtxSettings {
   updateRepo: string
   explicitCore: boolean
   launchOverrides: string
+  psuOverride: string
+  runtimesDir: string
 }
 
 export interface Paths {
@@ -207,13 +209,56 @@ export interface TargetStatus {
   isDefault: boolean
 }
 
+export interface SystemSpecs {
+  os: string
+  cpu: string
+  gpu: string
+  ram: string
+  storage: string
+  psu: string
+}
+
 export interface RuntimeInfo {
   root: string
   dataDir: string
   cacheDir: string
   shaderReplace: string | null
+  runtimesDir: string
+  sdlDir: string
   fsrDir: string
+  d3d12Dir: string
   bindings: string | null
+}
+
+export type RuntimeState = 'verified' | 'missing' | 'mismatch'
+
+export interface RuntimeStatus {
+  id: string
+  name: string
+  version: string
+  folder: string
+  path: string
+  status: RuntimeState
+  missing: string[]
+  mismatched: string[]
+}
+
+export interface RuntimeAudit {
+  root: string
+  runtimesDir: string
+  verified: number
+  total: number
+  runtimes: RuntimeStatus[]
+}
+
+export interface RuntimeProgress {
+  id: string | null
+  message: string
+}
+
+/// True when all three required runtimes are present and verified by SHA-256.
+export function runtimesReady(audit: RuntimeAudit | null): boolean {
+  return Boolean(audit && audit.total > 0 && audit.verified === audit.total)
 }
 
 export interface SaveResult {
@@ -283,6 +328,8 @@ export function defaultGtxSettings(): GtxSettings {
     updateRepo: DEFAULT_UPDATE_REPO,
     explicitCore: false,
     launchOverrides: '',
+    psuOverride: '',
+    runtimesDir: '',
   }
 }
 
@@ -368,6 +415,10 @@ export function validateConfig(config: Config): string[] {
   const runtimeDir = config.gtx.runtimeDir ?? ''
   if (runtimeDir && !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(runtimeDir)) {
     errors.push('Choose an absolute runtime folder.')
+  }
+  const runtimesDir = config.gtx.runtimesDir ?? ''
+  if (runtimesDir && !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(runtimesDir)) {
+    errors.push('Choose an absolute runtimes folder.')
   }
   errors.push(...validateGtxEnv(config.gtx.env))
   return errors

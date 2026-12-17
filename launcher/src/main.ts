@@ -5,7 +5,6 @@ import { open } from '@tauri-apps/plugin-dialog'
 import {
   CONSOLE_CHOICES,
   CREDITS,
-  FRAME_GENERATION_MODE,
   GTX_ENV_TOGGLES,
   HIDDEN_GTX_FEATURES,
   UPSCALER_CHOICES,
@@ -17,16 +16,22 @@ import {
   parentFolder,
   parseLaunchOverrides,
   releaseSummary,
+  runtimesReady,
   validateConfig,
   type Bootstrap,
   type Config,
   type GtxEnvKey,
   type GtxEnvOption,
   type LaunchOverrides,
+  type RuntimeAudit,
+  type RuntimeProgress,
+  type RuntimeState,
   type SaveResult,
+  type SystemSpecs,
   type TargetStatus,
   type UpdateInfo,
 } from './gtx.ts'
+import dogUrl from './assets/vodka-dog.jpg'
 import {
   GAME_SETTINGS,
   GAME_SETTING_GROUPS,
@@ -56,7 +61,7 @@ interface PrepareStatus {
   total: number | null
 }
 
-type Tab = 'launch' | 'graphics' | 'larp' | 'about'
+type Tab = 'launch' | 'graphics' | 'larp' | 'runtimes' | 'about'
 type Theme = 'light' | 'dark'
 
 const THEME_KEY = 'vodka-gtx-theme'
@@ -64,7 +69,8 @@ const THEME_KEY = 'vodka-gtx-theme'
 const NAV_TABS: { id: Tab; label: string }[] = [
   { id: 'launch', label: 'Launch' },
   { id: 'graphics', label: 'Graphics' },
-  { id: 'larp', label: 'LARP Toggles' },
+  { id: 'larp', label: 'LARP' },
+  { id: 'runtimes', label: 'Runtimes' },
   { id: 'about', label: 'Paths & About' },
 ]
 
@@ -97,6 +103,14 @@ let prepareTotal: number | null = null
 let prepareStartedAt: number | null = null
 let prepareElapsedMs = 0
 let prepareTimer: number | null = null
+let runtimeAudit: RuntimeAudit | null = null
+let runtimesError = ''
+let runtimesBusy = false
+let runtimesMessage = ''
+let runtimesMessageError = false
+let copiedPath = false
+let runtimeActiveId: string | null = null
+let systemSpecs: SystemSpecs | null = null
 
 function loadTheme(): Theme {
   try {
@@ -131,10 +145,6 @@ function options(choices: { value: string; label: string }[], current: string): 
     .join('')
 }
 
-function choiceLabel(choices: GtxEnvOption[], value: string): string {
-  return choices.find(choice => choice.value === value)?.label ?? value
-}
-
 function displayedCorePath(): string {
   return config.gtx.explicitCore ? config.paths.larpExe : target.path
 }
@@ -161,6 +171,10 @@ function runtimePathsHtml(): string {
     ['Data', runtime.dataDir],
     ['Cache', runtime.cacheDir],
     ['Shader replacements', runtime.shaderReplace],
+    ['Runtimes folder', runtime.runtimesDir],
+    ['SDL3 runtime', runtime.sdlDir],
+    ['FSR runtime', runtime.fsrDir],
+    ['D3D12 runtime', runtime.d3d12Dir],
     ['Bindings', runtime.bindings],
   ]
   return `<dl class="runtime-list">
@@ -171,13 +185,93 @@ function runtimePathsHtml(): string {
   </dl>`
 }
 
-function arcIndicator(): string {
-  return `<svg class="arc-gauge" viewBox="0 0 190 105" role="img" aria-label="GTX profile gauge">
-    <path class="arc-track" d="M 18 92 A 77 77 0 0 1 172 92" fill="none" stroke-width="11" stroke-linecap="round" />
-    <path class="arc-value" d="M 18 92 A 77 77 0 0 1 172 92" fill="none" stroke-width="11" stroke-linecap="round" stroke-dasharray="170 242" />
-    <line class="arc-needle" x1="152" y1="72" x2="174" y2="46" stroke-width="2.5" stroke-linecap="round" />
-    <circle class="arc-hub" cx="95" cy="92" r="6" />
-  </svg>`
+const RUNTIME_STATUS_LABEL: Record<RuntimeState, string> = {
+  verified: 'Verified',
+  missing: 'Missing',
+  mismatch: 'Mismatch',
+}
+
+function runtimeStatusBadge(status: RuntimeState, id: string): string {
+  if (runtimesBusy && runtimeActiveId === id) {
+    return `<span class="badge sha-badge warn" data-runtime-sha="${esc(id)}">Downloading…</span>`
+  }
+  const cls = status === 'verified' ? 'ok' : status === 'missing' ? 'bad' : 'warn'
+  return `<span class="badge sha-badge ${cls}" data-runtime-sha="${esc(id)}">${RUNTIME_STATUS_LABEL[status]}</span>`
+}
+
+function runtimesPromptHtml(): string {
+  if (!runtimeAudit || activeTab === 'runtimes' || runtimesReady(runtimeAudit)) return ''
+  const missing = runtimeAudit.runtimes.filter(runtime => runtime.status !== 'verified')
+  const names = missing.map(runtime => runtime.name).join(', ')
+  return `<div class="notice runtime-prompt" role="status">
+    <div>
+      <strong>First launch:</strong> ${missing.length} of ${runtimeAudit.total} required runtimes need attention (${esc(names)}).
+      Open the Runtimes tab and click Download Missing once, or import verified files.
+    </div>
+    <button type="button" class="btn-pill primary" data-action="open-runtimes">Open Runtimes</button>
+  </div>`
+}
+
+function runtimesTabHtml(): string {
+  if (runtimesError) {
+    return `<section class="tab-section"><header class="section-head"><p class="eyebrow">Runtime audit</p><h1>Runtimes</h1></header><article class="card runtimes-summary-card"><p class="status bad" role="status">${esc(runtimesError)}</p></article></section>`
+  }
+  if (!runtimeAudit) {
+    return `<section class="tab-section"><header class="section-head"><p class="eyebrow">Runtime audit</p><h1>Runtimes</h1></header><article class="card runtimes-summary-card"><p class="status" role="status">Checking runtimes…</p></article></section>`
+  }
+  const audit = runtimeAudit
+  const allOk = runtimesReady(audit)
+  const rows = audit.runtimes.map(runtime => `<div class="runtime-row">
+    <span class="runtime-dot ${runtime.status === 'verified' ? 'ok' : runtime.status === 'missing' ? 'bad' : 'warn'}" aria-hidden="true"></span>
+    <div class="runtime-meta">
+      <span class="runtime-name">${esc(runtime.name)} <span class="runtime-version">${esc(runtime.version)}</span></span>
+      <span class="runtime-detail">${runtime.status === 'missing'
+        ? `Missing: ${esc(runtime.missing.join(', '))}`
+        : runtime.status === 'mismatch'
+          ? `SHA-256 mismatch: ${esc(runtime.mismatched.join(', '))}`
+          : 'SHA-256 verified'}</span>
+    </div>
+    <code class="runtime-folder-badge" title="${esc(runtime.path)}">runtimes\\${esc(runtime.folder)}</code>
+    ${runtimeStatusBadge(runtime.status, runtime.id)}
+    <div class="runtime-actions">
+      <button type="button" class="btn-ghost" data-action="runtime-download" data-id="${esc(runtime.id)}" data-force="${runtime.status === 'verified' ? '1' : '0'}"${runtimesBusy ? ' disabled' : ''}>${runtime.status === 'verified' ? 'Re-download' : 'Download'}</button>
+      <button type="button" class="btn-ghost" data-action="runtime-import" data-id="${esc(runtime.id)}"${runtimesBusy ? ' disabled' : ''}>Import</button>
+      <button type="button" class="btn-ghost" data-action="runtime-folder" data-id="${esc(runtime.id)}">Folder</button>
+    </div>
+  </div>`).join('')
+  const message = runtimesMessage
+    ? `<p class="inline-message${runtimesMessageError ? ' bad' : ' ok'}" id="runtimes-message" role="status">${esc(runtimesMessage)}</p>`
+    : '<p class="inline-message" id="runtimes-message" role="status"></p>'
+  return `<section class="tab-section tab-fixed runtimes-tab">
+    <header class="section-head">
+      <h1>Runtimes</h1>
+      <p class="section-sub">Stored under <code>runtimes\\</code> and checked by SHA-256.</p>
+    </header>
+    <article class="card runtimes-summary-card">
+      <div class="card-head">
+        <div>
+          <h2>Runtime audit</h2>
+          <p class="card-sub">${allOk ? 'All Runtimes Verified' : 'Download the missing files once.'}</p>
+        </div>
+        <span class="badge ${allOk ? 'ok' : 'warn'}">${audit.verified} / ${audit.total} Verified · SHA-256</span>
+      </div>
+      <div class="runtime-path-line">
+        <code title="${esc(audit.runtimesDir)}">${esc(audit.runtimesDir)}</code>
+        <button type="button" class="btn-ghost" data-action="runtimes-copy">${copiedPath ? 'Copied' : 'Copy'}</button>
+      </div>
+      <div class="actions runtime-summary-actions">
+        <button type="button" class="btn-pill${allOk ? '' : ' primary'}" data-action="runtimes-download"${allOk || runtimesBusy ? ' disabled' : ''}>${runtimesBusy ? 'Working…' : allOk ? 'All Runtimes Verified' : 'Download Missing'}</button>
+        <button type="button" class="btn-pill" data-action="runtimes-browse"${runtimesBusy ? ' disabled' : ''}>Change Folder…</button>
+        ${config.gtx.runtimesDir ? `<button type="button" class="btn-pill ghost" data-action="runtimes-reset-folder"${runtimesBusy ? ' disabled' : ''}>Use Default</button>` : ''}
+        <button type="button" class="btn-pill" data-action="runtimes-recheck"${runtimesBusy ? ' disabled' : ''}>Recheck</button>
+        <button type="button" class="btn-pill ghost" data-action="runtimes-open-folder">Open Folder</button>
+      </div>
+      ${message}
+    </article>
+    <article class="card runtimes-list-card">
+      <div class="runtime-rows">${rows}</div>
+    </article>
+  </section>`
 }
 
 function consoleCardHtml(): string {
@@ -192,7 +286,7 @@ function consoleCardHtml(): string {
       </div>
       <button type="button" class="btn-ghost" data-action="toggle-console" aria-expanded="${consoleOpen}">${consoleOpen ? 'Hide' : 'Show'}</button>
     </div>
-    ${body}
+    <div class="console-body">${body}</div>
   </article>`
 }
 
@@ -256,14 +350,45 @@ function stopPrepareTimer(): void {
   }
 }
 
+function specText(value: string | undefined): string {
+  return value && value.trim() ? esc(value) : 'N/A'
+}
+
+function pcSpecsCardHtml(): string {
+  const specs = systemSpecs
+  const psuOverride = config.gtx.psuOverride ?? ''
+  const rows: [string, string][] = [
+    ['Windows', specText(specs?.os)],
+    ['CPU', specText(specs?.cpu)],
+    ['GPU', specText(specs?.gpu)],
+    ['RAM', specText(specs?.ram)],
+    ['Storage', specText(specs?.storage)],
+  ]
+  return `<article class="card specs-card">
+    <div class="card-head">
+      <h2>PC Specs</h2>
+    </div>
+    <dl class="specs-list">
+      ${rows.map(([label, value]) => `<div class="spec-row">
+        <dt>${label}</dt>
+        <dd title="${value}">${value}</dd>
+      </div>`).join('')}
+      <div class="spec-row spec-row-psu">
+        <dt><label for="psuOverride">PSU</label></dt>
+        <dd><input id="psuOverride" type="text" data-gtx="psuOverride" value="${esc(psuOverride)}" placeholder="${esc(specs?.psu ?? 'N/A')}" spellcheck="false" autocomplete="off" title="Windows does not report the PSU. Enter your PSU model or wattage." /></dd>
+      </div>
+    </dl>
+  </article>`
+}
+
 function launchTabHtml(): string {
   const shaderOk = Boolean(boot.runtime.shaderReplace)
-  const consoleLabel = choiceLabel(CONSOLE_CHOICES, config.launch.console)
-  const upscalerName = config.gtx.upscaler === 'off' ? 'Game Default' : 'FSR'
-  const upscalerMode = config.gtx.upscaler === 'off' ? '' : ` ${choiceLabel(UPSCALER_MODE_CHOICES, config.gtx.upscalerMode)}`
-  const frameGen = FRAME_GENERATION_MODE === 'off' ? 'Off' : FRAME_GENERATION_MODE
-  const ready = target.exists && shaderOk
+  const runtimesOk = runtimesReady(runtimeAudit)
+  const ready = target.exists && shaderOk && runtimesOk
   const readyLabel = running ? 'Running' : ready ? 'Ready' : 'Not ready'
+  const runtimesLabel = runtimeAudit
+    ? `${runtimeAudit.verified} / ${runtimeAudit.total} Verified`
+    : 'Checking runtimes…'
   const statusText = updateInfo?.updateAvailable
     ? `Vodka GTX v${updateInfo.latestVersion} is available — open Paths & About.`
     : updateMessage
@@ -275,34 +400,25 @@ function launchTabHtml(): string {
   const elapsedText = formatElapsed(prepareElapsedMsNow())
   return `<section class="tab-section">
     <div class="launch-layout">
-      <div class="launch-col">
-      <article class="card hero-card">
-        <p class="eyebrow">GTX 1080 Ti · ${esc(resolutionLabel())} · vodka.exe</p>
-        <h1 class="hero-title">Vodka GTX</h1>
-        <div class="profile-chips">
-          <span class="chip">${esc(consoleLabel)}</span>
-          <span class="chip">${esc(upscalerName)}${esc(upscalerMode)}</span>
-          <span class="chip">Frame Gen: ${esc(frameGen)}</span>
-        </div>
-        <div class="hero-readout-row">
-          <div class="hero-readout">
-            <span class="readout-main">${esc(resolutionLabel())}</span>
-            <span class="readout-slash">/</span>
-            <span class="readout-sub">GTX 1080 Ti</span>
+      <article class="card play-card">
+        <div class="card-head">
+          <div class="play-head-copy">
+            <h2>Play</h2>
+            <p class="card-sub" title="${esc(target.path)}">${esc(target.path)} · ${esc(resolutionLabel())}</p>
           </div>
-          ${arcIndicator()}
+          <span class="status-pill ${running ? 'live' : ready ? 'ok' : 'bad'}"><i></i>${esc(readyLabel)}</span>
         </div>
         <div class="status-pills">
           <span class="status-pill ${target.exists ? 'ok' : 'bad'}"><i></i>${target.exists ? 'Target found' : 'Target missing'}</span>
-          <span class="status-pill ${shaderOk ? 'ok' : 'bad'}"><i></i>${shaderOk ? 'Shader replacements' : 'Shader replacements missing'}</span>
-          <span class="status-pill ${running ? 'live' : ready ? 'ok' : 'bad'}"><i></i>${esc(readyLabel)}</span>
+          <span class="status-pill ${shaderOk ? 'ok' : 'bad'}"><i></i>${shaderOk ? 'Shaders found' : 'Shaders missing'}</span>
+          <span class="status-pill ${runtimesOk ? 'ok' : 'bad'}" title="${esc(runtimeAudit?.runtimesDir ?? '')}"><i></i>${esc(runtimesLabel)}</span>
         </div>
         <div class="launch-actions">
-          <button type="button" class="btn-play${locked ? ' locked' : ''}" id="play-btn" data-action="play"${running || saveBusy || locked ? ' disabled' : ''}${locked ? ` title="${LOCKED_LABEL}"` : ''}>
+          <button type="button" class="btn-play${locked ? ' locked' : ''}" id="play-btn" data-action="play"${running || saveBusy || locked || !runtimesOk ? ' disabled' : ''}${locked ? ` title="${LOCKED_LABEL}"` : !runtimesOk ? ' title="Download the required runtimes in the Runtimes tab."' : ''}>
             <span class="btn-play-copy">
               <span class="kicker">Launch</span>
               <span class="btn-play-title">Play</span>
-              <span class="btn-play-sub">${locked ? `${lockIcon()} ${LOCKED_LABEL}` : 'vodka.exe'}</span>
+              <span class="btn-play-sub">${locked ? `${lockIcon()} ${LOCKED_LABEL}` : !runtimesOk ? 'Runtimes missing' : 'vodka.exe'}</span>
             </span>
             <span class="btn-play-arrow" aria-hidden="true">${locked ? lockIcon() : '↗'}</span>
           </button>
@@ -314,34 +430,30 @@ function launchTabHtml(): string {
         <p class="process" id="process-message" role="status">${esc(processMessage)}</p>
         <p class="process update-status${updateError ? ' bad' : ''}" id="update-status" role="status">${esc(statusText)}</p>
       </article>
+      ${pcSpecsCardHtml()}
       <article class="card launch-command-card">
         <div class="card-head">
           <div>
             <h2>Launch Command</h2>
-            <p class="card-sub">Extra environment overrides for Play, Relaunch and Prepare Shaders.</p>
           </div>
         </div>
         <div class="field-group command-field">
           <label for="launchOverrides">Environment overrides</label>
           <input id="launchOverrides" type="text" data-gtx="launchOverrides" value="${esc(config.gtx.launchOverrides ?? '')}" placeholder="e.g. LARP_PROMOTE_BINDINGS=0, LARP_ALIAS_SHARE=0" spellcheck="false" autocomplete="off" />
-          <p class="field-hint">Comma-separated KEY=VALUE pairs. They override the LARP Toggles.</p>
+          <p class="field-hint">Comma-separated KEY=VALUE pairs. They override the LARP toggles.</p>
           ${overrideMessageHtml(parsedOverrides)}
         </div>
         <div class="actions">
           <button type="button" class="btn-pill primary relaunch-btn" id="relaunch-btn" data-action="relaunch"${saveBusy || locked || overrideError ? ' disabled' : ''}${locked ? ` title="${LOCKED_LABEL}"` : ''}>
             ${locked ? `${lockIcon()} Relaunch` : 'Relaunch'}
           </button>
-          <span class="fineprint relaunch-hint">${locked ? LOCKED_LABEL : 'Stops vodka.exe and starts it again with these overrides.'}</span>
+          <span class="fineprint relaunch-hint">${locked ? LOCKED_LABEL : 'Restarts vodka.exe with these settings.'}</span>
         </div>
       </article>
-      </div>
-      <div class="launch-col">
-      ${consoleCardHtml()}
       <article class="card prepare-card">
         <div class="card-head">
           <div>
             <h2>Prepare Shaders</h2>
-            <p class="card-sub">Runs vodka.exe prepare-shaders with the active profile and overrides.</p>
           </div>
           <button type="button" class="btn-pill${preparing ? ' danger' : ' primary'}" id="prepare-btn" data-action="${preparing ? 'cancel-prepare' : 'prepare-shaders'}"${!preparing && (saveBusy || overrideError) ? ' disabled' : ''}>
             ${preparing ? 'Cancel' : 'Prepare Shaders'}
@@ -359,8 +471,8 @@ function launchTabHtml(): string {
         </div>
         <p class="process" id="prepare-message" role="status">${esc(prepareMessage)}</p>
       </article>
-      </div>
     </div>
+    ${consoleCardHtml()}
   </section>`
 }
 
@@ -420,15 +532,14 @@ function graphicsTabHtml(): string {
     </article>`).join('')
   return `<section class="tab-section">
     <header class="section-head">
-      <p class="eyebrow">F10 settings.ini sync</p>
       <h1>Graphics</h1>
-      <p class="section-sub">Game picture and untested settings from <code>data\\7952987A\\settings.ini</code>. F10 in-game and this tab share the same file.</p>
+      <p class="section-sub">Game picture settings from <code>settings.ini</code>, shared with the F10 menu.</p>
     </header>
     <article class="card settings-toolbar">
       <div class="card-head">
         <div>
           <h2>settings.ini sync</h2>
-          <p class="card-sub">Changes save straight to the game file. These options are not locked by environment variables, so F10 stays live. Marked <span class="restart-badge">Restart</span> settings only apply at the next game start.</p>
+          <p class="card-sub">Changes save straight to the game file. <span class="restart-badge">Restart</span> settings apply at the next game start.</p>
         </div>
         <button type="button" class="btn-ghost" data-action="reload-settings"${gameSettingsLoading ? ' disabled' : ''}>Reload</button>
       </div>
@@ -451,15 +562,14 @@ function larpTabHtml(): string {
   </div>`).join('')
   return `<section class="tab-section">
     <header class="section-head">
-      <p class="eyebrow">GTX 1080 Ti environment controls</p>
-      <h1>LARP Toggles</h1>
-      <p class="section-sub">Console profile, upscaler defaults and hardware-level LARP_* toggles for the game process.</p>
+      <h1>LARP</h1>
+      <p class="section-sub">Console profile, upscaler and LARP_* toggles for the game process.</p>
     </header>
-    <article class="card">
+    <article class="card play-profile-card">
       <div class="card-head">
         <div>
           <h2>Play profile</h2>
-          <p class="card-sub">These values are applied every time you press Play.</p>
+          <p class="card-sub">Applied every time you press Play.</p>
         </div>
       </div>
       <div class="field-grid">
@@ -483,17 +593,17 @@ function larpTabHtml(): string {
           </label>
         </div>
       </div>
-      <p class="hidden-note">Hidden on GTX 1080 Ti: ${esc(HIDDEN_GTX_FEATURES.join(' · '))}.</p>
+      <p class="hidden-note">Hidden on this GTX profile: ${esc(HIDDEN_GTX_FEATURES.join(' · '))}.</p>
     </article>
-    <article class="card">
+    <article class="card larp-toggles-card">
       <div class="card-head">
         <div>
           <h2>LARP toggles</h2>
-          <p class="card-sub">Only changed values go to the game process. “Game default (unset)” removes the variable for that launch.</p>
+          <p class="card-sub">Only changed values are sent to the game process. “Game default (unset)” removes the variable.</p>
         </div>
         <button type="button" class="btn-ghost" data-action="reset-env">Reset tuning</button>
       </div>
-      <div class="toggle-list">${toggles}</div>
+      <div class="toggle-scroll"><div class="toggle-list">${toggles}</div></div>
     </article>
   </section>`
 }
@@ -508,12 +618,11 @@ function aboutTabHtml(): string {
   </li>`).join('')
   return `<section class="tab-section">
     <header class="section-head">
-      <p class="eyebrow">Folders, releases and credits</p>
       <h1>Paths &amp; About</h1>
-      <p class="section-sub">Target paths, the GitHub release check and project credits.</p>
+      <p class="section-sub">Target paths, release check and credits.</p>
     </header>
     <div class="about-grid">
-      <article class="card">
+      <article class="card target-card">
         <div class="card-head">
           <div>
             <h2>Game target &amp; paths</h2>
@@ -586,6 +695,7 @@ function aboutTabHtml(): string {
 function contentHtml(): string {
   if (activeTab === 'graphics') return graphicsTabHtml()
   if (activeTab === 'larp') return larpTabHtml()
+  if (activeTab === 'runtimes') return runtimesTabHtml()
   if (activeTab === 'about') return aboutTabHtml()
   return launchTabHtml()
 }
@@ -593,15 +703,17 @@ function contentHtml(): string {
 function render(): void {
   const noticeText = notice || boot.notice
   const nextTheme = theme === 'light' ? 'dark' : 'light'
+  const prevContent = app.querySelector<HTMLElement>('.content')
+  const contentScroll = prevContent?.scrollTop ?? 0
+  const innerScrolls = new Map<string, number>()
+  app.querySelectorAll<HTMLElement>('[data-scroll]').forEach(el => {
+    if (el.dataset.scroll && el.scrollTop > 0) innerScrolls.set(el.dataset.scroll, el.scrollTop)
+  })
   app.innerHTML = `
     <div class="app-shell">
       <header class="topbar" data-tauri-drag-region>
         <div class="brand" data-tauri-drag-region>
-          <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 5l8 14 8-14" />
-            </svg>
-          </span>
+          <span class="brand-mark" aria-hidden="true"><img src="${dogUrl}" alt="" /></span>
           <span class="wordmark">Vodka GTX</span>
           <span class="version-badge">v${esc(boot.version)}</span>
         </div>
@@ -627,8 +739,15 @@ function render(): void {
         </div>
       </header>
       ${noticeText ? `<div class="notice${noticeError || boot.notice ? ' error' : ''}" role="status">${esc(noticeText)}</div>` : ''}
+      ${runtimesPromptHtml()}
       <main class="content">${contentHtml()}</main>
     </div>`
+  const content = app.querySelector<HTMLElement>('.content')
+  if (content) content.scrollTop = contentScroll
+  app.querySelectorAll<HTMLElement>('[data-scroll]').forEach(el => {
+    const saved = el.dataset.scroll ? innerScrolls.get(el.dataset.scroll) : undefined
+    if (saved) el.scrollTop = saved
+  })
   const logEl = document.getElementById('log')
   if (logEl) {
     logEl.textContent = logs.join('\n')
@@ -690,7 +809,7 @@ function updateResultHtml(): string {
 
 function updateDynamic(): void {
   const play = document.getElementById('play-btn') as HTMLButtonElement | null
-  if (play) play.disabled = running || saveBusy || preparing
+  if (play) play.disabled = running || saveBusy || preparing || !runtimesReady(runtimeAudit)
   const stop = document.getElementById('stop-btn') as HTMLButtonElement | null
   if (stop) stop.disabled = !running
   const relaunchBtn = document.getElementById('relaunch-btn') as HTMLButtonElement | null
@@ -718,6 +837,155 @@ function updateDynamic(): void {
 function pushLog(line: string): void {
   logs.push(line)
   if (logs.length > MAX_LOGS) logs.shift()
+}
+
+async function copyText(text: string): Promise<void> {
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text)
+      return
+    }
+  } catch {
+    // Fall back to the selection copy below.
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  area.select()
+  document.execCommand('copy')
+  area.remove()
+}
+
+async function loadSpecs(): Promise<void> {
+  try {
+    systemSpecs = await invoke<SystemSpecs>('read_specs')
+  } catch {
+    systemSpecs = null
+  }
+  render()
+}
+
+async function loadRuntimes(): Promise<void> {
+  try {
+    runtimeAudit = await invoke<RuntimeAudit>('audit_runtimes', { config })
+    runtimesError = ''
+  } catch (error) {
+    runtimesError = String(error)
+  }
+  render()
+}
+
+async function browseRuntimesFolder(): Promise<void> {
+  if (runtimesBusy) return
+  const picked = await open({ title: 'Select the runtimes folder', directory: true, multiple: false })
+  if (typeof picked !== 'string') return
+  config.gtx.runtimesDir = picked
+  render()
+  await saveConfig()
+  await loadRuntimes()
+}
+
+async function resetRuntimesFolder(): Promise<void> {
+  if (runtimesBusy) return
+  config.gtx.runtimesDir = ''
+  render()
+  await saveConfig()
+  await loadRuntimes()
+}
+
+async function downloadRuntimes(): Promise<void> {
+  if (runtimesBusy) return
+  await saveQueue
+  runtimesBusy = true
+  runtimeActiveId = null
+  runtimesMessageError = false
+  runtimesMessage = 'Preparing download…'
+  render()
+  try {
+    runtimeAudit = await invoke<RuntimeAudit>('download_runtimes', { config })
+    runtimesError = ''
+    runtimesMessage = runtimesReady(runtimeAudit) ? 'All runtimes verified.' : 'Some runtimes still need attention.'
+    runtimesMessageError = !runtimesReady(runtimeAudit)
+  } catch (error) {
+    runtimesMessage = String(error)
+    runtimesMessageError = true
+  } finally {
+    runtimesBusy = false
+    runtimeActiveId = null
+    try {
+      runtimeAudit = await invoke<RuntimeAudit>('audit_runtimes', { config })
+    } catch {
+      // Keep the previous audit if a recheck fails.
+    }
+    render()
+  }
+}
+
+async function downloadRuntime(id: string, force: boolean): Promise<void> {
+  if (runtimesBusy) return
+  await saveQueue
+  runtimesBusy = true
+  runtimeActiveId = id
+  runtimesMessageError = false
+  runtimesMessage = force ? 'Re-downloading and verifying…' : 'Downloading and verifying…'
+  render()
+  try {
+    runtimeAudit = await invoke<RuntimeAudit>('download_runtime', { config, id, force })
+    runtimesError = ''
+    runtimesMessage = 'Runtime verified.'
+  } catch (error) {
+    runtimesMessage = String(error)
+    runtimesMessageError = true
+  } finally {
+    runtimesBusy = false
+    runtimeActiveId = null
+    try {
+      runtimeAudit = await invoke<RuntimeAudit>('audit_runtimes', { config })
+    } catch {
+      // Keep the previous audit if a recheck fails.
+    }
+    render()
+  }
+}
+
+async function importRuntime(id: string): Promise<void> {
+  if (runtimesBusy) return
+  const picked = await open({
+    title: 'Select runtime files or archive',
+    directory: false,
+    multiple: true,
+    filters: [{ name: 'Runtime files', extensions: ['dll', 'zip', 'nupkg', 'txt', 'md'] }],
+  })
+  const files = Array.isArray(picked) ? picked : typeof picked === 'string' ? [picked] : []
+  if (!files.length) return
+  await saveQueue
+  runtimesBusy = true
+  runtimesMessageError = false
+  runtimesMessage = 'Importing and verifying files…'
+  render()
+  try {
+    runtimeAudit = await invoke<RuntimeAudit>('import_runtime', { config, id, files })
+    runtimesError = ''
+    runtimesMessage = 'Import finished.'
+  } catch (error) {
+    runtimesMessage = String(error)
+    runtimesMessageError = true
+  } finally {
+    runtimesBusy = false
+    render()
+  }
+}
+
+async function openRuntimeFolder(id?: string): Promise<void> {
+  try {
+    await invoke('open_runtime_folder', { config, id: id ?? null })
+  } catch (error) {
+    runtimesMessage = String(error)
+    runtimesMessageError = true
+    render()
+  }
 }
 
 async function saveConfig(): Promise<void> {
@@ -750,7 +1018,7 @@ function setNotice(text: string, error = true): void {
 function changeSetting(key: string, value: unknown): void {
   if (key === 'console' || key === 'skipIntro') {
     ;(config.launch as Record<string, unknown>)[key] = value
-  } else if (key === 'upscaler' || key === 'upscalerMode' || key === 'checkOnStartup' || key === 'updateRepo' || key === 'launchOverrides') {
+  } else if (key === 'upscaler' || key === 'upscalerMode' || key === 'checkOnStartup' || key === 'updateRepo' || key === 'launchOverrides' || key === 'psuOverride') {
     ;(config.gtx as unknown as Record<string, unknown>)[key] = value
   } else if (key.startsWith('env.')) {
     const envKey = key.slice(4) as GtxEnvKey
@@ -952,6 +1220,7 @@ function wireEvents(): void {
         activeTab = button.dataset.tab as Tab
         render()
         if (activeTab === 'graphics') void loadGameSettings(true)
+        if (activeTab === 'runtimes') void loadRuntimes()
         return
       }
       switch (button.dataset.action) {
@@ -1000,6 +1269,46 @@ function wireEvents(): void {
           break
         case 'reset-env':
           await resetEnv()
+          break
+        case 'open-runtimes':
+          activeTab = 'runtimes'
+          render()
+          void loadRuntimes()
+          break
+        case 'runtimes-recheck':
+          await loadRuntimes()
+          break
+        case 'runtimes-download':
+          await downloadRuntimes()
+          break
+        case 'runtime-download':
+          if (button.dataset.id) await downloadRuntime(button.dataset.id, button.dataset.force === '1')
+          break
+        case 'runtimes-browse':
+          await browseRuntimesFolder()
+          break
+        case 'runtimes-reset-folder':
+          await resetRuntimesFolder()
+          break
+        case 'runtimes-open-folder':
+          await openRuntimeFolder()
+          break
+        case 'runtimes-copy':
+          if (runtimeAudit) {
+            await copyText(runtimeAudit.runtimesDir)
+            copiedPath = true
+            render()
+            window.setTimeout(() => {
+              copiedPath = false
+              render()
+            }, 1500)
+          }
+          break
+        case 'runtime-import':
+          if (button.dataset.id) await importRuntime(button.dataset.id)
+          break
+        case 'runtime-folder':
+          await openRuntimeFolder(button.dataset.id)
           break
         case 'check-update':
           await checkUpdates(true)
@@ -1058,7 +1367,7 @@ async function start(): Promise<void> {
       version: '0.1.0',
       defaultCoreExe: 'vodka.exe',
       target: { path: 'vodka.exe', exists: false, isDefault: true },
-      runtime: { root: '', dataDir: '', cacheDir: '', shaderReplace: null, fsrDir: '', bindings: null },
+      runtime: { root: '', dataDir: '', cacheDir: '', shaderReplace: null, runtimesDir: '', sdlDir: '', fsrDir: '', d3d12Dir: '', bindings: null },
       platform: 'windows',
       notice: bootError,
     }
@@ -1080,6 +1389,20 @@ async function start(): Promise<void> {
     running = event.payload.running
     processMessage = event.payload.message
     updateDynamic()
+  })
+  await listen<RuntimeProgress>('gtx-runtimes', event => {
+    if (!runtimesBusy) return
+    runtimesMessage = event.payload.message
+    runtimeActiveId = event.payload.id
+    const message = document.getElementById('runtimes-message')
+    if (message) message.textContent = runtimesMessage
+    if (runtimeActiveId) {
+      const badge = document.querySelector<HTMLElement>(`[data-runtime-sha="${runtimeActiveId}"]`)
+      if (badge) {
+        badge.textContent = 'Downloading…'
+        badge.className = 'badge sha-badge warn'
+      }
+    }
   })
   await listen<PrepareStatus>('gtx-prepare', event => {
     const payload = event.payload
@@ -1106,6 +1429,8 @@ async function start(): Promise<void> {
     if (activeTab === 'graphics' && !gameSettingsLoading) void loadGameSettings(true)
   })
   render()
+  void loadSpecs()
+  void loadRuntimes()
   if (config.gtx.checkOnStartup) void checkUpdates(false)
 }
 

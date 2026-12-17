@@ -106,6 +106,11 @@ pub struct GtxSettings {
     pub explicit_core: bool,
     /// Raw comma-separated KEY=VALUE environment overrides from the Launch Command card.
     pub launch_overrides: String,
+    /// Optional manual PSU label because Windows does not expose PSU model/wattage.
+    pub psu_override: String,
+    /// Optional custom folder that holds the D3D12, sdl3 and fsr runtime subfolders.
+    /// Empty means `<runtime>\runtimes`.
+    pub runtimes_dir: PathBuf,
 }
 
 impl Default for GtxSettings {
@@ -119,6 +124,8 @@ impl Default for GtxSettings {
             update_repo: DEFAULT_UPDATE_REPO.into(),
             explicit_core: false,
             launch_overrides: String::new(),
+            psu_override: String::new(),
+            runtimes_dir: PathBuf::new(),
         }
     }
 }
@@ -366,6 +373,10 @@ impl Config {
     ensure!(
         self.gtx.runtime_dir.as_os_str().is_empty() || self.gtx.runtime_dir.is_absolute(),
         "Choose an absolute runtime folder."
+    );
+    ensure!(
+        self.gtx.runtimes_dir.as_os_str().is_empty() || self.gtx.runtimes_dir.is_absolute(),
+        "Choose an absolute runtimes folder."
     );
     ensure!(
         matches!(self.gtx.upscaler.as_str(), "fsr" | "off"),

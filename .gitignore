@@ -4,6 +4,8 @@ dist/
 launcher/src-tauri/target/
 launcher/src-tauri/gen/
 *.pdb
+release/
+.release-stage/
 
 # Local runtime files and game binaries
 launcher/vodka.exe

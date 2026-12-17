@@ -21,6 +21,7 @@ import {
   parentFolder,
   parseLaunchOverrides,
   releaseSummary,
+  runtimesReady,
   validateConfig,
   validateGtxEnv,
 } from '../src/gtx.ts'
@@ -32,6 +33,7 @@ test('defaults target vodka.exe with FSR and frame generation off', () => {
   assert.equal(gtx.runtimeDir, '')
   assert.equal(gtx.upscaler, 'fsr')
   assert.equal(gtx.upscalerMode, 'auto')
+  assert.equal(gtx.runtimesDir, '')
   assert.equal(FRAME_GENERATION_MODE, 'off')
   assert.deepEqual(gtx.env, emptyGtxEnv())
   assert.equal(gtx.updateRepo, DEFAULT_UPDATE_REPO)
@@ -109,6 +111,8 @@ test('config validation accepts defaults and reports bad fields', () => {
   assert.equal(validateConfig({ ...valid, gtx: { ...valid.gtx, updateRepo: 'not a repo' } }).length, 1)
   assert.equal(validateConfig({ ...valid, gtx: { ...valid.gtx, runtimeDir: 'relative\\runtime' } }).length, 1)
   assert.equal(validateConfig({ ...valid, gtx: { ...valid.gtx, runtimeDir: 'D:\\Vodka\\runtime' } }).length, 0)
+  assert.equal(validateConfig({ ...valid, gtx: { ...valid.gtx, runtimesDir: 'relative\\runtimes' } }).length, 1)
+  assert.equal(validateConfig({ ...valid, gtx: { ...valid.gtx, runtimesDir: 'D:\\Vodka\\runtimes' } }).length, 0)
   assert.equal(isValidUpdateRepo('Cxncer/vodka-gtx'), true)
   assert.equal(isValidUpdateRepo('https://github.com/Cxncer/vodka-gtx'), false)
   assert.equal(isValidUpdateRepo('Cxncer/..'), false)
@@ -160,6 +164,23 @@ test('async compute toggle has unset, 1 and 0 choices', () => {
   assert.equal(isValidEnvValue(toggle.key, '1'), true)
   assert.equal(isValidEnvValue(toggle.key, '0'), true)
   assert.equal(isValidEnvValue(toggle.key, '2'), false)
+})
+
+test('runtimesReady requires all three runtimes to be verified', () => {
+  assert.equal(runtimesReady(null), false)
+  const make = (status) => ({
+    root: 'C:/Vodka',
+    runtimesDir: 'C:/Vodka/runtimes',
+    verified: status === 'verified' ? 3 : 2,
+    total: 3,
+    runtimes: ['d3d12', 'sdl3', 'fsr'].map(id => ({
+      id, name: id, version: '1', folder: id, path: '', status: id === 'fsr' ? status : 'verified', missing: [], mismatched: [],
+    })),
+  })
+  assert.equal(runtimesReady(make('verified')), true)
+  assert.equal(runtimesReady(make('missing')), false)
+  assert.equal(runtimesReady(make('mismatch')), false)
+  assert.equal(runtimesReady({ root: '', runtimesDir: '', verified: 0, total: 0, runtimes: [] }), false)
 })
 
 test('credits name SKUZA, cgz12345 and Cxncer with clear roles', () => {

@@ -155,32 +155,23 @@ pub fn validate_env(env: &GtxEnv) -> Result<()> {
     Ok(())
 }
 
-fn runtime_dir(root: &Path, game_dir: &Path, name: &str, marker: &str) -> PathBuf {
-    let beside = root.join(name);
-    if beside.join(marker).is_file() {
-        return beside;
-    }
-    let in_game = game_dir.join("bin").join(name);
-    if in_game.join(marker).is_file() {
-        return in_game;
-    }
-    beside
-}
-
 #[derive(Clone, Debug)]
 pub struct RuntimePaths {
     pub root: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub shader_replace: Option<PathBuf>,
+    pub runtimes_dir: PathBuf,
+    pub sdl_dir: PathBuf,
     pub fsr_dir: PathBuf,
+    pub d3d12_dir: PathBuf,
     pub bindings: Option<PathBuf>,
 }
 
 /// True when a folder looks like a full VODKA runtime installation. The
 /// launcher's own source folder is not one, even when it holds a copied exe.
 fn is_runtime_folder(dir: &Path) -> bool {
-    dir.join("SDL3.dll").is_file() && dir.join("shader-replace").is_dir()
+    dir.join("shader-replace").is_dir() || dir.join("runtimes").is_dir()
 }
 
 /// Folder that supplies data, cache, shader replacements, FSR, SDL3 and the
@@ -217,6 +208,15 @@ pub fn runtime_root(config: &Config, exe: &Path, base: &Path) -> PathBuf {
     exe_root
 }
 
+/// Folder that holds `D3D12`, `sdl3` and `fsr`. Uses the custom folder when set,
+/// and `<runtime root>\runtimes` otherwise.
+pub fn runtimes_root(config: &Config, exe: &Path, base: &Path) -> PathBuf {
+    if !config.gtx.runtimes_dir.as_os_str().is_empty() {
+        return config.gtx.runtimes_dir.clone();
+    }
+    runtime_root(config, exe, base).join(crate::runtimes::RUNTIMES_DIR)
+}
+
 /// Resolve runtime paths from the runtime folder. Saved values win when they
 /// are usable; empty or stale values fall back to the runtime folder.
 pub fn runtime_paths(config: &Config, exe: &Path, base: &Path) -> RuntimePaths {
@@ -236,12 +236,7 @@ pub fn runtime_paths(config: &Config, exe: &Path, base: &Path) -> RuntimePaths {
         let beside = root.join("shader-replace");
         beside.is_dir().then_some(beside)
     };
-    let fsr_dir = runtime_dir(
-        &root,
-        &config.paths.game_dir,
-        "fsr",
-        "amd_fidelityfx_loader_dx12.dll",
-    );
+    let runtimes = runtimes_root(config, exe, base);
     let bindings = if !config.paths.bindings.as_os_str().is_empty()
         && config.paths.bindings.is_file()
     {
@@ -257,7 +252,10 @@ pub fn runtime_paths(config: &Config, exe: &Path, base: &Path) -> RuntimePaths {
         data_dir,
         cache_dir,
         shader_replace,
-        fsr_dir,
+        sdl_dir: runtimes.join("sdl3"),
+        fsr_dir: runtimes.join("fsr"),
+        d3d12_dir: runtimes.join("D3D12"),
+        runtimes_dir: runtimes,
         bindings,
     }
 }
@@ -312,8 +310,8 @@ fn apply_launch_env(command: &mut Command, config: &Config, paths: &RuntimePaths
         .env("LARP_ULTRAWIDE", "0");
     // Upscaler, render scale and resolution stay out of the child environment
     // so settings.ini and the live F10 menu own them.
-    if paths.root.join("SDL3.dll").is_file() {
-        command.env("LARP_SDL_PATH", &paths.root);
+    if paths.sdl_dir.join("SDL3.dll").is_file() {
+        command.env("LARP_SDL_PATH", &paths.sdl_dir);
     }
     if let Some(shader_replace) = &paths.shader_replace {
         command.env("LARP_SHADER_REPLACE", shader_replace);
@@ -386,17 +384,11 @@ pub fn build_play_command(config: &Config, exe: &Path, base: &Path) -> Result<Co
             exe.display()
         );
     }
-    let exe_root = exe
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| base.to_path_buf());
-    let d3d12_core = exe_root.join("D3D12").join("D3D12Core.dll");
+    let missing = crate::runtimes::missing_names(&paths.runtimes_dir);
     ensure!(
-        d3d12_core.is_file(),
-        "D3D12Core.dll was not found beside the target executable: {}. Copy the D3D12 folder from the runtime next to {} (or run the copy inside the full runtime folder).",
-        d3d12_core.display(),
-        exe.display()
+        missing.is_empty(),
+        "Required runtimes are missing: {}. Open the Runtimes tab to download them once.",
+        missing.join(", ")
     );
     ensure_runtime_dirs(&paths)?;
 
@@ -427,13 +419,33 @@ mod tests {
     use super::*;
     use crate::config::{Config, DEFAULT_CORE_EXE, GtxEnv, Paths};
 
+    fn touch_runtimes(root: &Path) {
+        for (folder, files) in [
+            ("D3D12", &["D3D12Core.dll", "LICENSE.txt", "LICENSE-CODE.txt"][..]),
+            ("sdl3", &["SDL3.dll", "sdl3-license.txt"][..]),
+            (
+                "fsr",
+                &[
+                    "amd_fidelityfx_loader_dx12.dll",
+                    "amd_fidelityfx_upscaler_dx12.dll",
+                    "amd_fidelityfx_framegeneration_dx12.dll",
+                    "LICENSE.md",
+                ][..],
+            ),
+        ] {
+            let dir = root.join("runtimes").join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            for name in files {
+                fs::write(dir.join(name), b"").unwrap();
+            }
+        }
+    }
+
     fn fixture(root: &Path) -> Config {
         let game = root.join("game");
         fs::create_dir_all(&game).unwrap();
         fs::create_dir_all(root.join("shader-replace")).unwrap();
-        fs::create_dir_all(root.join("D3D12")).unwrap();
-        fs::write(root.join("D3D12").join("D3D12Core.dll"), b"").unwrap();
-        fs::write(root.join("SDL3.dll"), b"").unwrap();
+        touch_runtimes(root);
         fs::write(game.join(GAME_EXE), b"").unwrap();
         fs::write(root.join(DEFAULT_CORE_EXE), b"").unwrap();
         fs::write(game.join("bindings.ini"), b"").unwrap();
@@ -517,11 +529,7 @@ mod tests {
         let game = temp.path().join("game");
         fs::create_dir_all(&launcher).unwrap();
         fs::create_dir_all(runtime.join("shader-replace")).unwrap();
-        fs::create_dir_all(runtime.join("D3D12")).unwrap();
-        fs::write(runtime.join("D3D12").join("D3D12Core.dll"), b"").unwrap();
-        fs::write(runtime.join("SDL3.dll"), b"").unwrap();
-        fs::create_dir_all(runtime.join("fsr")).unwrap();
-        fs::write(runtime.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"").unwrap();
+        touch_runtimes(&runtime);
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"").unwrap();
         fs::write(game.join("bindings.ini"), b"").unwrap();
@@ -559,7 +567,11 @@ mod tests {
         );
         assert_eq!(
             env_of(&command, "LARP_FSR_PATH").as_deref(),
-            Some(runtime.join("fsr").to_string_lossy().as_ref())
+            Some(runtime.join("runtimes").join("fsr").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_of(&command, "LARP_SDL_PATH").as_deref(),
+            Some(runtime.join("runtimes").join("sdl3").to_string_lossy().as_ref())
         );
         // Nothing was created in the launcher folder.
         assert!(!launcher.join("data").exists());
@@ -612,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn target_folder_without_the_d3d12_runtime_is_rejected() {
+    fn target_folder_without_the_runtimes_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let config = fixture(root);
@@ -628,7 +640,8 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains("D3D12Core.dll"), "{error}");
+        assert!(error.contains("Required runtimes are missing"), "{error}");
+        assert!(error.contains("Direct3D 12 Agility SDK"), "{error}");
     }
 
     #[test]
@@ -638,14 +651,8 @@ mod tests {
         let launcher = temp.path().join("launcher");
         let game = temp.path().join("game");
         fs::create_dir_all(runtime.join("shader-replace")).unwrap();
-        fs::create_dir_all(runtime.join("D3D12")).unwrap();
-        fs::write(runtime.join("D3D12").join("D3D12Core.dll"), b"").unwrap();
-        fs::write(runtime.join("SDL3.dll"), b"").unwrap();
-        fs::create_dir_all(runtime.join("fsr")).unwrap();
-        fs::write(runtime.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"").unwrap();
+        touch_runtimes(&runtime);
         fs::create_dir_all(&launcher).unwrap();
-        fs::create_dir_all(launcher.join("D3D12")).unwrap();
-        fs::write(launcher.join("D3D12").join("D3D12Core.dll"), b"").unwrap();
         let exe = launcher.join("vodka.exe");
         fs::write(&exe, b"").unwrap();
         fs::create_dir_all(&game).unwrap();
@@ -683,11 +690,11 @@ mod tests {
         );
         assert_eq!(
             env_of(&command, "LARP_SDL_PATH").as_deref(),
-            Some(runtime.to_string_lossy().as_ref())
+            Some(runtime.join("runtimes").join("sdl3").to_string_lossy().as_ref())
         );
         assert_eq!(
             env_of(&command, "LARP_FSR_PATH").as_deref(),
-            Some(runtime.join("fsr").to_string_lossy().as_ref())
+            Some(runtime.join("runtimes").join("fsr").to_string_lossy().as_ref())
         );
         assert_eq!(
             env_of(&command, "LARP_MNK_BINDINGS").as_deref(),
@@ -885,5 +892,35 @@ mod tests {
             assert!(is_managed_larp_env(key), "{key}");
         }
         assert!(!is_managed_larp_env("LARP_MY_OWN_TUNING"));
+    }
+
+    #[test]
+    fn custom_runtimes_dir_drives_launch_env_and_missing_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = fixture(root);
+        let custom_parent = temp.path().join("custom");
+        touch_runtimes(&custom_parent);
+        let custom = custom_parent.join("runtimes");
+        fs::remove_dir_all(root.join("runtimes")).unwrap();
+        config.gtx.runtimes_dir = custom.clone();
+        let exe = root.join(DEFAULT_CORE_EXE);
+        let command = build_play_command(&config, &exe, root).unwrap();
+        assert_eq!(
+            env_of(&command, "LARP_FSR_PATH").as_deref(),
+            Some(custom.join("fsr").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_of(&command, "LARP_SDL_PATH").as_deref(),
+            Some(custom.join("sdl3").to_string_lossy().as_ref())
+        );
+        // Data and cache still stay in the portable runtime root.
+        assert_eq!(
+            env_of(&command, "LARP_DATA_DIR").as_deref(),
+            Some(root.join("data").to_string_lossy().as_ref())
+        );
+        // A custom folder without the runtimes still blocks Play.
+        config.gtx.runtimes_dir = temp.path().join("empty");
+        assert!(build_play_command(&config, &exe, root).is_err());
     }
 }

@@ -3,7 +3,9 @@
 mod config;
 mod gtx;
 mod runner;
+mod runtimes;
 mod settings;
+mod specs;
 mod updates;
 
 use std::{
@@ -39,7 +41,10 @@ struct RuntimeInfo {
     data_dir: String,
     cache_dir: String,
     shader_replace: Option<String>,
+    runtimes_dir: String,
+    sdl_dir: String,
     fsr_dir: String,
+    d3d12_dir: String,
     bindings: Option<String>,
 }
 
@@ -137,7 +142,10 @@ fn runtime_info(config: &Config, base: &Path) -> RuntimeInfo {
         data_dir: paths.data_dir.display().to_string(),
         cache_dir: paths.cache_dir.display().to_string(),
         shader_replace: paths.shader_replace.map(|path| path.display().to_string()),
+        runtimes_dir: paths.runtimes_dir.display().to_string(),
+        sdl_dir: paths.sdl_dir.display().to_string(),
         fsr_dir: paths.fsr_dir.display().to_string(),
+        d3d12_dir: paths.d3d12_dir.display().to_string(),
         bindings: paths.bindings.map(|path| path.display().to_string()),
     }
 }
@@ -234,6 +242,86 @@ fn cancel_prepare_shaders(state: State<'_, Launcher>) -> Reply<()> {
     reply(state.prepare.stop())
 }
 
+/// Resolved folder that holds `D3D12`, `sdl3` and `fsr` (custom or `<runtime>\runtimes`).
+fn runtimes_dir_for(config: &Config, base: &Path) -> PathBuf {
+    let exe = config::resolve_core_path(config, base);
+    gtx::runtimes_root(config, &exe, base)
+}
+
+/// Read the local Windows, CPU, GPU, RAM and storage specs.
+#[tauri::command]
+async fn read_specs() -> Reply<specs::SystemSpecs> {
+    tauri::async_runtime::spawn_blocking(|| reply(Ok(specs::detect())))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Read-only audit of the 3 GTX runtimes. It never writes config or files.
+#[tauri::command]
+fn audit_runtimes(state: State<'_, Launcher>, config: Config) -> Reply<runtimes::RuntimeAudit> {
+    reply(Ok(runtimes::audit(&runtimes_dir_for(&config, &state.base))))
+}
+
+#[tauri::command]
+async fn download_runtimes(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<runtimes::RuntimeAudit> {
+    let dir = runtimes_dir_for(&config, &state.base);
+    tauri::async_runtime::spawn_blocking(move || reply(runtimes::download_all(&app, &dir)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn download_runtime(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+    force: bool,
+) -> Reply<runtimes::RuntimeAudit> {
+    let dir = runtimes_dir_for(&config, &state.base);
+    tauri::async_runtime::spawn_blocking(move || {
+        reply(runtimes::download_one(&app, &dir, &id, force))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn import_runtime(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+    files: Vec<String>,
+) -> Reply<runtimes::RuntimeAudit> {
+    let dir = runtimes_dir_for(&config, &state.base);
+    let files: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+    tauri::async_runtime::spawn_blocking(move || reply(runtimes::import(&app, &dir, &id, &files)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn open_runtime_folder(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: Option<String>,
+) -> Reply<()> {
+    reply((|| {
+        let runtimes_dir = runtimes_dir_for(&config, &state.base);
+        let dir = match id.as_deref() {
+            Some(id) => runtimes_dir.join(runtimes::package(id)?.folder),
+            None => runtimes_dir,
+        };
+        std::fs::create_dir_all(&dir)?;
+        updates::open_folder(&dir)
+    })())
+}
+
 #[tauri::command]
 async fn check_update(repo: Option<String>) -> Reply<updates::UpdateInfo> {
     let repo = repo
@@ -299,6 +387,12 @@ fn main() {
             stop_game,
             start_prepare_shaders,
             cancel_prepare_shaders,
+            read_specs,
+            audit_runtimes,
+            download_runtimes,
+            download_runtime,
+            import_runtime,
+            open_runtime_folder,
             check_update,
             open_url,
             open_folder,
