@@ -11,6 +11,7 @@ release/
 launcher/vodka.exe
 launcher/vodka.exe.*
 launcher/D3D12/
+launcher/runtimes/
 launcher/bindings.ini
 launcher-config.json
 launcher-config.json.bak
