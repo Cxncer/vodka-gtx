@@ -11,7 +11,6 @@ import {
   UPSCALER_MODE_CHOICES,
   defaultGtxSettings,
   emptyGtxEnv,
-  gtxEnvEntries,
   isCoreFileName,
   isValidUpdateRepo,
   parentFolder,
@@ -38,26 +37,15 @@ interface ProcessStatus {
   message: string
 }
 
-type Tab = 'dashboard' | 'toggles' | 'paths'
-type DockTab = 'log' | 'paths' | 'env'
+type Tab = 'launch' | 'graphics' | 'about'
+type Theme = 'light' | 'dark'
+
+const THEME_KEY = 'vodka-gtx-theme'
 
 const NAV_TABS: { id: Tab; label: string }[] = [
-  { id: 'dashboard', label: 'Dashboard' },
-  { id: 'toggles', label: 'LARP Toggles' },
-  { id: 'paths', label: 'Paths & Updates' },
-]
-
-const DOCK_TABS: { id: DockTab; label: string }[] = [
-  { id: 'log', label: 'Console Log' },
-  { id: 'paths', label: 'Resolved Paths' },
-  { id: 'env', label: 'Env Preview' },
-]
-
-const TOGGLE_GROUPS: { title: string; icon: string; glass?: boolean; keys: GtxEnvKey[] }[] = [
-  { title: 'Mesh & topology', icon: '◈', keys: ['meshScopedBarriers', 'topologyQuads'] },
-  { title: 'Ambient probes', icon: '◎', glass: true, keys: ['ambientProbeGrid', 'ambientAoTaps'] },
-  { title: 'Resolve & aliasing', icon: '∿', glass: true, keys: ['ambientFastResolve', 'aliasShare'] },
-  { title: 'Shadow mesh', icon: '◫', keys: ['skipShadowMesh'] },
+  { id: 'launch', label: 'Launch' },
+  { id: 'graphics', label: 'Graphics & LARP' },
+  { id: 'about', label: 'Paths & About' },
 ]
 
 const app = document.querySelector<HTMLDivElement>('#app')!
@@ -77,8 +65,26 @@ let updating = false
 let updateInfo: UpdateInfo | null = null
 let updateMessage = ''
 let updateError = false
-let activeTab: Tab = 'dashboard'
-let dockTab: DockTab = 'log'
+let activeTab: Tab = 'launch'
+let consoleOpen = true
+
+function loadTheme(): Theme {
+  try {
+    const saved = localStorage.getItem(THEME_KEY)
+    if (saved === 'dark' || saved === 'light') return saved
+  } catch {
+    // Storage can be unavailable in some webviews.
+  }
+  return 'light'
+}
+
+let theme: Theme = loadTheme()
+
+function applyTheme(): void {
+  document.documentElement.dataset.theme = theme
+}
+
+applyTheme()
 
 function esc(value: string): string {
   return value
@@ -118,7 +124,7 @@ function resolutionLabel(): string {
   return '1080p'
 }
 
-function runtimePathsHtml(theme: 'light' | 'dark'): string {
+function runtimePathsHtml(): string {
   const runtime = boot.runtime
   const rows: [string, string | null][] = [
     ['Working folder', runtime.root],
@@ -127,7 +133,7 @@ function runtimePathsHtml(theme: 'light' | 'dark'): string {
     ['Shader replacements', runtime.shaderReplace],
     ['Bindings', runtime.bindings],
   ]
-  return `<dl class="runtime-list ${theme}">
+  return `<dl class="runtime-list">
     ${rows.map(([label, value]) => `<div>
       <dt>${esc(label)}</dt>
       <dd>${value ? `<code>${esc(value)}</code>` : '<span class="missing">Not found</span>'}</dd>
@@ -135,294 +141,266 @@ function runtimePathsHtml(theme: 'light' | 'dark'): string {
   </dl>`
 }
 
-function profileControlsHtml(): string {
-  return `<div class="profile-controls">
-    <label class="pill-field">
-      <span>Console</span>
-      <select id="console" data-launch="console">${options(CONSOLE_CHOICES, config.launch.console)}</select>
-    </label>
-    <label class="pill-field">
-      <span>Upscaler</span>
-      <select id="upscaler" data-gtx="upscaler">${options(UPSCALER_CHOICES, config.gtx.upscaler)}</select>
-    </label>
-    <label class="pill-field">
-      <span>FSR mode</span>
-      <select id="upscalerMode" data-gtx="upscalerMode"${config.gtx.upscaler === 'off' ? ' disabled' : ''}>${options(UPSCALER_MODE_CHOICES, config.gtx.upscalerMode)}</select>
-    </label>
-    <label class="check-field">
-      <input id="skipIntro" type="checkbox" data-launch="skipIntro"${config.launch.skipIntro ? ' checked' : ''} />
-      <span>Skip intro</span>
-    </label>
-  </div>`
-}
-
 function arcIndicator(): string {
   return `<svg class="arc-gauge" viewBox="0 0 190 105" role="img" aria-label="GTX profile gauge">
-    <path d="M 18 92 A 77 77 0 0 1 172 92" fill="none" stroke="rgba(20,20,20,0.10)" stroke-width="11" stroke-linecap="round" />
-    <path d="M 18 92 A 77 77 0 0 1 172 92" fill="none" stroke="#141414" stroke-width="11" stroke-linecap="round" stroke-dasharray="170 242" />
-    <line x1="152" y1="72" x2="174" y2="46" stroke="#141414" stroke-width="2.5" stroke-linecap="round" />
-    <circle cx="95" cy="92" r="6" fill="#141414" />
-    <circle cx="95" cy="92" r="2.2" fill="#F7F6F2" />
+    <path class="arc-track" d="M 18 92 A 77 77 0 0 1 172 92" fill="none" stroke-width="11" stroke-linecap="round" />
+    <path class="arc-value" d="M 18 92 A 77 77 0 0 1 172 92" fill="none" stroke-width="11" stroke-linecap="round" stroke-dasharray="170 242" />
+    <line class="arc-needle" x1="152" y1="72" x2="174" y2="46" stroke-width="2.5" stroke-linecap="round" />
+    <circle class="arc-hub" cx="95" cy="92" r="6" />
   </svg>`
 }
 
-function heroBlock(mode: Tab): string {
+function consoleCardHtml(): string {
+  const body = consoleOpen
+    ? '<pre class="log" id="log" aria-label="Game output"></pre>'
+    : '<p class="console-empty">Console hidden. Show it to view live game output.</p>'
+  return `<article class="card console-card">
+    <div class="card-head">
+      <div>
+        <h2>Console log</h2>
+        <p class="card-sub">Live output from vodka.exe.smooth2</p>
+      </div>
+      <button type="button" class="btn-ghost" data-action="toggle-console" aria-expanded="${consoleOpen}">${consoleOpen ? 'Hide' : 'Show'}</button>
+    </div>
+    ${body}
+  </article>`
+}
+
+function launchTabHtml(): string {
+  const shaderOk = Boolean(boot.runtime.shaderReplace)
   const consoleLabel = choiceLabel(CONSOLE_CHOICES, config.launch.console)
   const upscalerName = config.gtx.upscaler === 'off' ? 'Game Default' : 'FSR'
   const upscalerMode = config.gtx.upscaler === 'off' ? '' : ` ${choiceLabel(UPSCALER_MODE_CHOICES, config.gtx.upscalerMode)}`
-  const heading = mode === 'toggles' ? 'LARP Tuning' : 'Vodka GTX'
-  const sub = mode === 'toggles' ? 'GTX 1080 Ti environment controls' : 'GTX 1080 Ti launcher profile'
-  return `<section class="hero-panel">
-    <p class="eyebrow">${esc(sub)}</p>
-    <h1 class="hero-title">${esc(heading)}</h1>
-    <div class="profile-chips">
-      <span class="chip">${esc(consoleLabel)}</span>
-      <span class="chip">${esc(upscalerName)}${esc(upscalerMode)}</span>
-      <span class="chip">Frame Gen: ${esc(FRAME_GENERATION_MODE === 'off' ? 'Off' : FRAME_GENERATION_MODE)}</span>
-    </div>
-    <div class="hero-readout-row">
-      <div class="hero-readout">
-        <span class="readout-main">${esc(resolutionLabel())}</span>
-        <span class="readout-slash">/</span>
-        <span class="readout-sub">GTX 1080 Ti</span>
-      </div>
-      ${arcIndicator()}
-    </div>
-    ${mode === 'dashboard'
-      ? profileControlsHtml()
-      : `<p class="hero-note">Only changed values go to the game process. “Game default (unset)” removes the variable for that launch.</p>
-         <button type="button" class="btn-pill" data-action="reset-env">Reset tuning</button>`}
-    <p class="hidden-note">Hidden on GTX 1080 Ti: ${esc(HIDDEN_GTX_FEATURES.join(' · '))}.</p>
-  </section>`
-}
-
-function envSelectHtml(toggle: (typeof GTX_ENV_TOGGLES)[number]): string {
-  return `<select id="env-${toggle.key}" data-env="${toggle.key}" aria-label="${esc(toggle.env)}">
-    ${options(toggle.options, config.gtx.env[toggle.key])}
-  </select>`
-}
-
-function toggleCardsHtml(): string {
-  const byKey = new Map(GTX_ENV_TOGGLES.map(toggle => [toggle.key, toggle]))
-  return TOGGLE_GROUPS.map(group => {
-    const rows = group.keys.map(key => {
-      const toggle = byKey.get(key)
-      if (!toggle) return ''
-      return `<div class="toggle-row" title="${esc(toggle.description)}">
-        <div class="toggle-meta">
-          <span class="toggle-label">${esc(toggle.label)}</span>
-          <code class="env-code">${esc(toggle.env)}</code>
-        </div>
-        ${envSelectHtml(toggle)}
-      </div>`
-    }).join('')
-    const extra = group.keys.includes('skipShadowMesh')
-      ? '<p class="card-footnote">Shadow cascades stay close to the game default when unset.</p>'
-      : ''
-    return `<article class="bento-card${group.glass ? ' glass' : ''}">
-      <div class="bento-head">
-        <span class="icon-badge" aria-hidden="true">${group.icon}</span>
-        <button type="button" class="card-arrow" data-action="open-paths" aria-label="Open paths and updates" title="Paths &amp; Updates">↗</button>
-      </div>
-      <h3>${esc(group.title)}</h3>
-      <div class="toggle-stack">${rows}</div>
-      ${extra}
-    </article>`
-  }).join('')
-}
-
-function pathsViewHtml(): string {
-  const corePath = displayedCorePath()
-  return `<section class="paths-view">
-    <article class="panel-card target-panel">
-      <div class="bento-head">
-        <span class="icon-badge" aria-hidden="true">⌂</span>
-        <button type="button" class="card-arrow" data-action="browse-exe" aria-label="Choose executable" title="Choose executable">↗</button>
-      </div>
-      <div class="panel-title-row">
-        <h2>Game target &amp; paths</h2>
-        ${targetBadge()}
-      </div>
-      <div class="field-group">
-        <label for="gameDir">Game folder</label>
-        <div class="path-control">
-          <input id="gameDir" type="text" readonly value="${esc(config.paths.gameDir)}" title="${esc(config.paths.gameDir)}" />
-          <button type="button" class="btn-pill" data-action="browse-game">Browse…</button>
-        </div>
-        <p class="field-hint">Folder that contains game_scarlett_master.exe.</p>
-      </div>
-      <div class="field-group">
-        <label for="coreExe">VODKA GTX executable</label>
-        <div class="path-control">
-          <input id="coreExe" type="text" readonly value="${esc(corePath)}" title="${esc(corePath)}" />
-          <button type="button" class="btn-pill" data-action="browse-exe">Browse…</button>
-          <button type="button" class="btn-pill ghost" data-action="use-default" title="Use vodka.exe.smooth2">Use default</button>
-        </div>
-        <p class="field-hint">The launcher runs this file from the runtime folder.</p>
-      </div>
-      <p class="status ${target.exists ? 'ok' : 'bad'}" id="target-status">
-        ${target.exists ? 'Target found:' : 'Target missing:'} <code>${esc(target.path)}</code>
-      </p>
-      ${runtimePathsHtml('light')}
-    </article>
-    <div class="paths-side">
-      <article class="panel-card">
-        <div class="bento-head">
-          <span class="icon-badge" aria-hidden="true">◐</span>
-          <span class="icon-spacer"></span>
-        </div>
-        <h2>Play profile</h2>
-        ${profileControlsHtml()}
-      </article>
-      <article class="panel-card updates-card">
-        <div class="bento-head">
-          <span class="icon-badge" aria-hidden="true">↻</span>
-          <button type="button" class="card-arrow" data-action="check-update"${updating ? ' disabled' : ''} aria-label="Check GitHub releases" title="Check GitHub releases">↗</button>
-        </div>
-        <div class="panel-title-row">
-          <h2>Updates</h2>
-          <span class="version-tag">Installed v${esc(boot.version)}</span>
-        </div>
-        <div class="field-group">
-          <label for="updateRepo">Vodka GTX repository</label>
-          <input id="updateRepo" type="text" data-gtx="updateRepo" value="${esc(config.gtx.updateRepo)}" spellcheck="false" />
-          <p class="field-hint">GitHub owner/repo used for the release check.</p>
-        </div>
-        <label class="check-field">
-          <input id="checkOnStartup" type="checkbox" data-gtx="checkOnStartup"${config.gtx.checkOnStartup ? ' checked' : ''} />
-          <span>Check on startup</span>
-        </label>
-        <div class="actions">
-          <button type="button" class="btn-pill" data-action="check-update"${updating ? ' disabled' : ''}>Check for updates</button>
-        </div>
-        <div id="update-result">${updateResultHtml()}</div>
-        <p class="fineprint">Reads GitHub release metadata only. It never downloads files or changes <code>vodka.exe.smooth2</code>, <code>vodka.exe.smooth</code> or <code>launcher-config.json</code>.</p>
-      </article>
-      <p class="config-path">Config: <code>${esc(boot.configPath)}</code></p>
-    </div>
-  </section>`
-}
-
-function lightContentHtml(): string {
-  if (activeTab === 'paths') return pathsViewHtml()
-  const mode = activeTab
-  return `<section class="hero-grid">
-    ${heroBlock(mode)}
-    <div class="bento-grid">${toggleCardsHtml()}</div>
-  </section>`
-}
-
-function dockContentHtml(): string {
-  if (dockTab === 'paths') return runtimePathsHtml('dark')
-  if (dockTab === 'env') {
-    const pairs: [string, string][] = [
-      ['LARP_LOG', 'info'],
-      ['LARP_UPSCALER', config.gtx.upscaler],
-    ]
-    if (config.gtx.upscaler !== 'off') pairs.push(['LARP_UPSCALER_SCALE', choiceLabel(UPSCALER_MODE_CHOICES, config.gtx.upscalerMode)])
-    pairs.push(...gtxEnvEntries(config.gtx.env))
-    pairs.push(
-      ['LARP_FRAME_GENERATION', 'off'],
-      ['LARP_ULTRAWIDE', '0'],
-      ['LARP_GAME_DIR', config.paths.gameDir],
-      ['LARP_DATA_DIR', boot.runtime.dataDir],
-      ['LARP_CACHE_DIR', boot.runtime.cacheDir],
-      ['LARP_SHADER_REPLACE', boot.runtime.shaderReplace ?? ''],
-      ['LARP_FSR_PATH', boot.runtime.fsrDir],
-      ['LARP_MNK_BINDINGS', boot.runtime.bindings ?? ''],
-    )
-    const visible = pairs.filter((pair) => pair[1] !== '')
-    return `<pre class="env-preview" aria-label="Environment preview">${esc(visible.map(([key, value]) => `${key}=${value}`).join('\n'))}</pre>`
-  }
-  return '<pre class="log" id="log" aria-label="Game output"></pre>'
-}
-
-function darkPanelHtml(): string {
-  const shaderOk = Boolean(boot.runtime.shaderReplace)
-  const exitLabel = running ? 'Game running' : processMessage
+  const frameGen = FRAME_GENERATION_MODE === 'off' ? 'Off' : FRAME_GENERATION_MODE
+  const ready = target.exists && shaderOk
+  const readyLabel = running ? 'Running' : ready ? 'Ready' : 'Not ready'
   const statusText = updateInfo?.updateAvailable
-    ? `Vodka GTX v${updateInfo.latestVersion} is available — open Paths & Updates.`
+    ? `Vodka GTX v${updateInfo.latestVersion} is available — open Paths & About.`
     : updateMessage
-  return `<section class="dark-zone">
-    <div class="dark-grid">
-      <div class="console-panel">
-        <div class="console-top">
-          <div class="status-chips">
-            <span class="status-chip ${target.exists ? 'ok' : 'bad'}"><i></i>${target.exists ? 'Target found' : 'Target missing'}</span>
-            <span class="status-chip ${shaderOk ? 'ok' : 'bad'}"><i></i>${shaderOk ? 'Shader replacements' : 'Shader replacements missing'}</span>
-            <span class="status-chip neutral"><i></i>${esc(exitLabel)}</span>
-          </div>
-          <div class="dock-tabs">
-            ${DOCK_TABS.map(tab => `<button type="button" class="dock-pill${dockTab === tab.id ? ' active' : ''}" data-dock="${tab.id}">${esc(tab.label)}</button>`).join('')}
-          </div>
+  return `<section class="tab-section">
+    <div class="launch-layout">
+      <article class="card hero-card">
+        <p class="eyebrow">GTX 1080 Ti · ${esc(resolutionLabel())} · vodka.exe.smooth2</p>
+        <h1 class="hero-title">Vodka GTX</h1>
+        <div class="profile-chips">
+          <span class="chip">${esc(consoleLabel)}</span>
+          <span class="chip">${esc(upscalerName)}${esc(upscalerMode)}</span>
+          <span class="chip">Frame Gen: ${esc(frameGen)}</span>
         </div>
-        <div class="dock-body">${dockContentHtml()}</div>
-      </div>
-      <aside class="launch-panel">
-        <button type="button" class="launch-card launch-play" id="play-btn" data-action="play"${running || saveBusy ? ' disabled' : ''}>
-          <span class="launch-copy">
-            <span class="launch-kicker">Launch</span>
-            <span class="launch-title">Play</span>
-            <span class="launch-sub">vodka.exe.smooth2</span>
-          </span>
-          <span class="launch-arrow" aria-hidden="true">↗</span>
-        </button>
-        <div class="launch-row">
-          <button type="button" class="launch-card launch-stop" id="stop-btn" data-action="stop"${running ? '' : ' disabled'}>
-            <span class="launch-kicker">Process</span>
-            <span class="launch-small-title">Stop</span>
+        <div class="hero-readout-row">
+          <div class="hero-readout">
+            <span class="readout-main">${esc(resolutionLabel())}</span>
+            <span class="readout-slash">/</span>
+            <span class="readout-sub">GTX 1080 Ti</span>
+          </div>
+          ${arcIndicator()}
+        </div>
+        <div class="status-pills">
+          <span class="status-pill ${target.exists ? 'ok' : 'bad'}"><i></i>${target.exists ? 'Target found' : 'Target missing'}</span>
+          <span class="status-pill ${shaderOk ? 'ok' : 'bad'}"><i></i>${shaderOk ? 'Shader replacements' : 'Shader replacements missing'}</span>
+          <span class="status-pill ${running ? 'live' : ready ? 'ok' : 'bad'}"><i></i>${esc(readyLabel)}</span>
+        </div>
+        <div class="launch-actions">
+          <button type="button" class="btn-play" id="play-btn" data-action="play"${running || saveBusy ? ' disabled' : ''}>
+            <span class="btn-play-copy">
+              <span class="kicker">Launch</span>
+              <span class="btn-play-title">Play</span>
+              <span class="btn-play-sub">vodka.exe.smooth2</span>
+            </span>
+            <span class="btn-play-arrow" aria-hidden="true">↗</span>
           </button>
-          <button type="button" class="launch-card launch-update" data-action="check-update"${updating ? ' disabled' : ''}>
-            <span class="launch-kicker">GitHub</span>
-            <span class="launch-small-title">Check GitHub Release</span>
-            <span class="launch-sub">${esc(config.gtx.updateRepo)}</span>
+          <button type="button" class="btn-stop" id="stop-btn" data-action="stop"${running ? '' : ' disabled'}>
+            <span class="kicker">Process</span>
+            <span class="btn-stop-title">Stop</span>
           </button>
         </div>
         <p class="process" id="process-message" role="status">${esc(processMessage)}</p>
         <p class="process update-status${updateError ? ' bad' : ''}" id="update-status" role="status">${esc(statusText)}</p>
-        <footer class="credits-footer">
-          <span class="credits-label">Credits</span>
-          ${CREDITS.map(credit => `<span class="credit-item">
-            ${credit.url
-              ? `<button type="button" class="credit-link" data-action="open-credit" data-url="${esc(credit.url)}">${esc(credit.name)}</button>`
-              : `<span class="credit-name">${esc(credit.name)}</span>`}
-            <span class="credit-role">${esc(credit.role)}</span>
-          </span>`).join('<span class="credit-dot">·</span>')}
-        </footer>
-      </aside>
+      </article>
+      ${consoleCardHtml()}
     </div>
   </section>`
 }
 
+function graphicsTabHtml(): string {
+  const toggles = GTX_ENV_TOGGLES.map(toggle => `<div class="toggle-item">
+    <div class="toggle-meta">
+      <span class="toggle-label">${esc(toggle.label)}</span>
+      <code class="env-code">${esc(toggle.env)}</code>
+      <p class="toggle-desc">${esc(toggle.description)}</p>
+    </div>
+    <select id="env-${toggle.key}" data-env="${toggle.key}" aria-label="${esc(toggle.env)}">
+      ${options(toggle.options, config.gtx.env[toggle.key])}
+    </select>
+  </div>`).join('')
+  return `<section class="tab-section">
+    <header class="section-head">
+      <p class="eyebrow">GTX 1080 Ti environment controls</p>
+      <h1>Graphics &amp; LARP</h1>
+      <p class="section-sub">Profile settings and tuning variables for the game process.</p>
+    </header>
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h2>Play profile</h2>
+          <p class="card-sub">These values are applied every time you press Play.</p>
+        </div>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="console">Console profile</label>
+          <select id="console" data-launch="console">${options(CONSOLE_CHOICES, config.launch.console)}</select>
+        </div>
+        <div class="field">
+          <label for="upscaler">Upscaler</label>
+          <select id="upscaler" data-gtx="upscaler">${options(UPSCALER_CHOICES, config.gtx.upscaler)}</select>
+        </div>
+        <div class="field">
+          <label for="upscalerMode">FSR mode</label>
+          <select id="upscalerMode" data-gtx="upscalerMode"${config.gtx.upscaler === 'off' ? ' disabled' : ''}>${options(UPSCALER_MODE_CHOICES, config.gtx.upscalerMode)}</select>
+        </div>
+        <div class="field">
+          <label>Intro</label>
+          <label class="check-card">
+            <input id="skipIntro" type="checkbox" data-launch="skipIntro"${config.launch.skipIntro ? ' checked' : ''} />
+            <span>Skip intro</span>
+          </label>
+        </div>
+      </div>
+      <p class="hidden-note">Hidden on GTX 1080 Ti: ${esc(HIDDEN_GTX_FEATURES.join(' · '))}.</p>
+    </article>
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h2>LARP toggles</h2>
+          <p class="card-sub">Only changed values go to the game process. “Game default (unset)” removes the variable for that launch.</p>
+        </div>
+        <button type="button" class="btn-ghost" data-action="reset-env">Reset tuning</button>
+      </div>
+      <div class="toggle-list">${toggles}</div>
+    </article>
+  </section>`
+}
+
+function aboutTabHtml(): string {
+  const corePath = displayedCorePath()
+  const credits = CREDITS.map(credit => `<li class="credit-item">
+    ${credit.url
+      ? `<button type="button" class="credit-link" data-action="open-credit" data-url="${esc(credit.url)}">${esc(credit.name)}</button>`
+      : `<span class="credit-name">${esc(credit.name)}</span>`}
+    <span class="credit-role">${esc(credit.role)}</span>
+  </li>`).join('')
+  return `<section class="tab-section">
+    <header class="section-head">
+      <p class="eyebrow">Folders, releases and credits</p>
+      <h1>Paths &amp; About</h1>
+      <p class="section-sub">Target paths, the GitHub release check and project credits.</p>
+    </header>
+    <div class="about-grid">
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Game target &amp; paths</h2>
+            <p class="card-sub">The launcher runs the selected executable from the runtime folder.</p>
+          </div>
+          <button type="button" class="btn-ghost" data-action="browse-exe">Browse…</button>
+        </div>
+        ${targetBadge()}
+        <div class="field-group">
+          <label for="gameDir">Game folder</label>
+          <div class="path-control">
+            <input id="gameDir" type="text" readonly value="${esc(config.paths.gameDir)}" title="${esc(config.paths.gameDir)}" />
+            <button type="button" class="btn-pill" data-action="browse-game">Browse…</button>
+          </div>
+          <p class="field-hint">Folder that contains game_scarlett_master.exe.</p>
+        </div>
+        <div class="field-group">
+          <label for="coreExe">vodka.exe.smooth2 executable path</label>
+          <div class="path-control">
+            <input id="coreExe" type="text" readonly value="${esc(corePath)}" title="${esc(corePath)}" />
+            <button type="button" class="btn-pill" data-action="browse-exe">Browse…</button>
+            <button type="button" class="btn-pill ghost" data-action="use-default" title="Use vodka.exe.smooth2">Use default</button>
+          </div>
+          <p class="field-hint">Use the default target or choose another .exe, .exe.smooth or .exe.smooth2 file.</p>
+        </div>
+        <p class="status ${target.exists ? 'ok' : 'bad'}" id="target-status">
+          ${target.exists ? 'Target found:' : 'Target missing:'} <code>${esc(target.path)}</code>
+        </p>
+        <h3 class="subhead">Resolved paths</h3>
+        ${runtimePathsHtml()}
+      </article>
+      <div class="stack">
+        <article class="card updates-card">
+          <div class="card-head">
+            <div>
+              <h2>Updates</h2>
+              <p class="card-sub">GitHub release check for Cxncer/vodka-gtx.</p>
+            </div>
+            <span class="version-tag">Installed v${esc(boot.version)}</span>
+          </div>
+          <div class="field-group">
+            <label for="updateRepo">Vodka GTX repository</label>
+            <input id="updateRepo" type="text" data-gtx="updateRepo" value="${esc(config.gtx.updateRepo)}" spellcheck="false" />
+            <p class="field-hint">GitHub owner/repo used for the release check.</p>
+          </div>
+          <label class="check-card">
+            <input id="checkOnStartup" type="checkbox" data-gtx="checkOnStartup"${config.gtx.checkOnStartup ? ' checked' : ''} />
+            <span>Check on startup</span>
+          </label>
+          <div class="actions">
+            <button type="button" class="btn-pill primary" data-action="check-update"${updating ? ' disabled' : ''}>Check GitHub Release</button>
+          </div>
+          <div id="update-result">${updateResultHtml()}</div>
+          <p class="fineprint">Reads GitHub release metadata only. It never downloads files or changes <code>vodka.exe.smooth2</code>, <code>vodka.exe.smooth</code> or <code>launcher-config.json</code>.</p>
+        </article>
+        <article class="card credits-card">
+          <div class="card-head">
+            <div>
+              <h2>Credits</h2>
+              <p class="card-sub">People who made this launcher and its runtime possible.</p>
+            </div>
+          </div>
+          <ul class="credit-list">${credits}</ul>
+        </article>
+      </div>
+    </div>
+    <p class="config-path">Config: <code>${esc(boot.configPath)}</code></p>
+  </section>`
+}
+
+function contentHtml(): string {
+  if (activeTab === 'graphics') return graphicsTabHtml()
+  if (activeTab === 'about') return aboutTabHtml()
+  return launchTabHtml()
+}
+
 function render(): void {
   const noticeText = notice || boot.notice
+  const nextTheme = theme === 'light' ? 'dark' : 'light'
   app.innerHTML = `
     <div class="app-shell">
-      <section class="light-zone">
-        <div class="light-glow" aria-hidden="true"></div>
-        <header class="topbar">
-          <div class="brand">
-            <span class="brand-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-                <path d="M5 7h14M5 12h10M5 17h14" />
-              </svg>
-            </span>
-            <span class="brand-mark" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4 5l8 14 8-14" />
-              </svg>
-            </span>
-            <span class="wordmark">Vodka GTX</span>
-            <span class="version-badge">v${esc(boot.version)}</span>
-          </div>
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 5l8 14 8-14" />
+            </svg>
+          </span>
+          <span class="wordmark">Vodka GTX</span>
+          <span class="version-badge">v${esc(boot.version)}</span>
+        </div>
+        <div class="topbar-right">
           <nav class="nav-pills" aria-label="Sections">
             ${NAV_TABS.map(tab => `<button type="button" class="nav-pill${activeTab === tab.id ? ' active' : ''}" data-tab="${tab.id}">${esc(tab.label)}</button>`).join('')}
           </nav>
-        </header>
-        ${noticeText ? `<div class="notice${noticeError || boot.notice ? ' error' : ''}" role="status">${esc(noticeText)}</div>` : ''}
-        <main class="light-content">${lightContentHtml()}</main>
-      </section>
-      ${darkPanelHtml()}
+          <button type="button" class="theme-toggle" data-action="toggle-theme" aria-label="Switch to ${nextTheme} mode" title="Switch to ${nextTheme} mode">
+            <span class="theme-icon" aria-hidden="true">${theme === 'light' ? '☾' : '☀'}</span>
+            <span>${theme === 'light' ? 'Dark' : 'Light'}</span>
+          </button>
+        </div>
+      </header>
+      ${noticeText ? `<div class="notice${noticeError || boot.notice ? ' error' : ''}" role="status">${esc(noticeText)}</div>` : ''}
+      <main class="content">${contentHtml()}</main>
     </div>`
   const logEl = document.getElementById('log')
   if (logEl) {
@@ -458,7 +436,7 @@ function updateDynamic(): void {
   const status = document.getElementById('update-status')
   if (status) {
     status.textContent = updateInfo?.updateAvailable
-      ? `Vodka GTX v${updateInfo.latestVersion} is available — open Paths & Updates.`
+      ? `Vodka GTX v${updateInfo.latestVersion} is available — open Paths & About.`
       : updateMessage
     status.classList.toggle('bad', updateError)
   }
@@ -638,6 +616,17 @@ async function openUrl(url: string): Promise<void> {
   }
 }
 
+function toggleTheme(): void {
+  theme = theme === 'light' ? 'dark' : 'light'
+  applyTheme()
+  try {
+    localStorage.setItem(THEME_KEY, theme)
+  } catch {
+    // Theme still applies for this session.
+  }
+  render()
+}
+
 function wireEvents(): void {
   app.addEventListener('click', async event => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button')
@@ -648,14 +637,12 @@ function wireEvents(): void {
         render()
         return
       }
-      if (button.dataset.dock) {
-        dockTab = button.dataset.dock as DockTab
-        render()
-        return
-      }
       switch (button.dataset.action) {
-        case 'open-paths':
-          activeTab = 'paths'
+        case 'toggle-theme':
+          toggleTheme()
+          break
+        case 'toggle-console':
+          consoleOpen = !consoleOpen
           render()
           break
         case 'browse-game':
