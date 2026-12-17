@@ -5,7 +5,7 @@
 [![Tauri](https://img.shields.io/badge/Tauri-2.0-FFC131?logo=tauri&logoColor=white)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-backend-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-frontend-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![GPU](https://img.shields.io/badge/GPU-GTX%201080%20Ti%20(Pascal)-76B900?logo=nvidia&logoColor=white)](https://github.com/Cxncer/vodka-gtx)
+[![GPU](https://img.shields.io/badge/GPU-GTX%20-76B900?logo=nvidia&logoColor=white)](https://github.com/Cxncer/vodka-gtx)
 
 A lightweight launcher forked from `vodka-nomesh`, tailored for **NVIDIA GTX (Pascal)** GPUs. Built on the launcher architecture of `skuza-oss/vodka` v0.7.6 and `cgz12345/vodka-legacy` v0.8.5.
 
