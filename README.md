@@ -1,46 +1,42 @@
 # Vodka GTX Launcher
 
-Vodka GTX is a fork from vodka-nomesh and modified more to support GTX gpus only and boost performance. It follows the
-launcher architecture of `skuza-oss/vodka` v0.7.6 and `cgz12345/vodka-legacy` v0.8.5.
+[![GitHub Release](https://img.shields.io/github/v/release/Cxncer/vodka-gtx?display_name=tag&label=release)](https://github.com/Cxncer/vodka-gtx/releases)
+[![Version](https://img.shields.io/badge/version-v0.1.0-blue)](https://github.com/Cxncer/vodka-gtx)
+[![Tauri](https://img.shields.io/badge/Tauri-2.0-FFC131?logo=tauri&logoColor=white)](https://tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-backend-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-frontend-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![GPU](https://img.shields.io/badge/GPU-GTX%201080%20Ti%20(Pascal)-76B900?logo=nvidia&logoColor=white)](https://github.com/Cxncer/vodka-gtx)
 
-## Location and safety
+A lightweight launcher forked from `vodka-nomesh`, tailored for **NVIDIA GTX (Pascal)** GPUs. Built on the launcher architecture of `skuza-oss/vodka` v0.7.6 and `cgz12345/vodka-legacy` v0.8.5.
 
-Everything lives in `vodka-gtx/`. The reference checkout `vodka-v0.7.6/`,
-`vodka-legacy/`, the game binaries and existing `launcher-config.json` are not
-modified.
+## Features & Safety
 
-- `vodka.exe` is the default target.
-- Frame Generation is always Off for Play (`LARP_FRAME_GENERATION=off`).
-- DLSS, MVFG / multi-frame generation, Ultrawide, Ray Reconstruction, Neural
-  Rendering and Frame Warp are hidden and forced off.
-- FSR upscaling stays available. (Most stable)
-- The launcher never writes `launcher-config.json` on startup. It saves only
-  after you change a setting.
-- The update check only reads GitHub release metadata and opens the release
-  page. It never downloads or replaces files.
+- Lives independently in `vodka-gtx/` — leaves `vodka-v0.7.6/`, `vodka-legacy/`, game binaries, and existing `launcher-config.json` untouched.
+- Defaults to `vodka.exe.smooth2` (customizable via **Browse…** / **Use default**).
+- Forces Frame Generation **Off** (`LARP_FRAME_GENERATION=off`).
+- Hides and disables unsupported RTX/DLSS options (DLSS, MVFG, Ultrawide, Ray Reconstruction, Neural Rendering, Frame Warp). **FSR** remains available as the default.
+- Never writes `launcher-config.json` on startup—saves only when you change a setting.
+- Read-only update check: queries GitHub Releases metadata and opens the release page without downloading or overwriting files.
 
+## Resolved Runtime Paths
 
-| Path | Environment variable | Value |
+| Path | Environment Variable | Value |
 | --- | --- | --- |
-| Working folder | (process current directory) | runtime folder |
-| Data and saves | `LARP_DATA_DIR` | `<runtime>\data` (always) |
-| Shader and pipeline cache | `LARP_CACHE_DIR` | `<runtime>\cache` (always) |
-| Shader replacements | `LARP_SHADER_REPLACE` | saved `shaderReplace` if it is a folder, else `<runtime>\shader-replace` |
-| SDL3 | `LARP_SDL_PATH` | runtime folder when it holds `SDL3.dll` |
-| Key bindings | `LARP_MNK_BINDINGS` | saved `bindings` if the file exists, else `<gameDir>\bindings.ini` |
+| Working folder | *(process cwd)* | Runtime folder |
+| Data & saves | `LARP_DATA_DIR` | `<runtime>\data` |
+| Shader cache | `LARP_CACHE_DIR` | `<runtime>\cache` |
+| Shader replacements | `LARP_SHADER_REPLACE` | Saved `shaderReplace` folder, or `<runtime>\shader-replace` |
+| SDL3 | `LARP_SDL_PATH` | Runtime folder (if `SDL3.dll` is present) |
+| Key bindings | `LARP_MNK_BINDINGS` | Saved `bindings` file, or `<gameDir>\bindings.ini` |
 | FSR runtime | `LARP_FSR_PATH` | `<runtime>\fsr` |
 
-Old saved `dataDir` and `cacheDir` values are ignored. Play stops with an error
-when `D3D12\D3D12Core.dll` is not beside the target exe, when there is no
-`shader-replace` folder, or when a saved `shaderReplace` folder does not exist.
-The Game target card shows the resolved paths before you press Play.
+> Launch aborts cleanly if `D3D12\D3D12Core.dll` is missing beside the target exe or if the `shader-replace` folder does not exist. Old saved `dataDir` / `cacheDir` values are ignored.
 
-## GTX 1080 Ti tuning
+## GTX 1080 Ti Tuning
 
-The tuning card writes these variables into the child process only when they
-have a value:
+Only set values are injected into the child process; unset toggles are cleared from the child environment to prevent shell leaks.
 
-| UI toggle | Environment variable | Values |
+| UI Toggle | Environment Variable | Values |
 | --- | --- | --- |
 | Mesh scoped barriers | `LARP_MESH_SCOPED_BARRIERS` | unset, `1`, `0` |
 | Ambient probe grid | `LARP_AMBIENT_PROBE_GRID` | unset, `80x45`, `48x27`, `64x36`, `96x54` |
@@ -50,26 +46,13 @@ have a value:
 | Topology quads | `LARP_TOPOLOGY_QUADS` | unset, `1`, `0` |
 | Alias share | `LARP_ALIAS_SHARE` | unset, `1`, `0` |
 
-Unset toggles are removed from the child environment, so a value from a shell
-cannot leak into the launch.
+## Config & Updates
 
-## Config compatibility
-
-The launcher reads and preserves the v0.7.6 `launcher-config.json` shape
-(`paths`, `launch`, `theme`, `language`, `rememberWindowState`) and unknown
-fields. It adds a `gtx` block for its own settings. Obsolete NoMesh keys
-(`nomesh`, `useNoMesh`, `meshMode`, ...) are ignored on load and removed the
-next time you save.
-
-## Update check
-
-The default repository is `Cxncer/vodka-gtx`. Change it in the Updates card if
-the repository moves. The check uses `GET /repos/{owner}/{repo}/releases/latest`
-on `api.github.com` and compares versions. A newer release shows a note and an
-**Open release page** button. Nothing is installed automatically.
+- **Config compatibility:** Reads and preserves the v0.7.6 `launcher-config.json` structure and unknown fields, stores launcher-specific settings under `gtx`, and drops obsolete NoMesh keys on save.
+- **Update check:** Queries `GET /repos/Cxncer/vodka-gtx/releases/latest` (repo editable in the UI) and shows an **Open release page** button when a newer version is available.
 
 ## Credits
 
 - **SKUZA** — original VODKA creator
-- **cgz12345** — NoMesh work (Vodka Legacy)
+- **cgz12345** — NoMesh work (`vodka-legacy`)
 - **Cxncer** — Vodka GTX
