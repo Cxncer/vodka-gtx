@@ -5,7 +5,6 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -29,8 +28,13 @@ const fn member(name: &'static str, source: &'static str, sha256: &'static str) 
 }
 
 enum Source {
-    Archive { url: &'static str },
-    Files { base: &'static str },
+    Archive {
+        url: &'static str,
+        sha256: &'static str,
+    },
+    Files {
+        base: &'static str,
+    },
 }
 
 pub struct Package {
@@ -52,6 +56,7 @@ pub const PACKAGES: &[Package] = &[
         folder: "D3D12",
         source: Source::Archive {
             url: "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg",
+            sha256: "70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC",
         },
         members: &[
             member(
@@ -78,6 +83,7 @@ pub const PACKAGES: &[Package] = &[
         folder: "sdl3",
         source: Source::Archive {
             url: "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip",
+            sha256: "368BED8B24E44AD9EA372990814F2343FCFB9E468ABB7F8F4A3BC146C7304752",
         },
         members: &[
             member(
@@ -202,7 +208,7 @@ fn status(runtimes: &Path, package: &Package) -> RuntimeStatus {
         let file = dir.join(member.name);
         if !file.is_file() {
             missing.push(member.name);
-        } else if !matches(&file, member) {
+        } else if fs::metadata(&file).map_or(true, |meta| meta.len() == 0) || !matches(&file, member) {
             mismatched.push(member.name);
         }
     }
@@ -257,6 +263,20 @@ pub fn missing_names(runtimes: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+/// Remove stale staging folders left in `<runtime>\runtimes` by older builds.
+fn cleanup_stale_staging(runtimes: &Path) {
+    let Ok(entries) = fs::read_dir(runtimes) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with(".tmp") && entry.path().is_dir() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn emit(app: &AppHandle, id: Option<&'static str>, message: impl Into<String>) {
     let _ = app.emit(
         "gtx-runtimes",
@@ -277,92 +297,266 @@ fn client() -> Result<Client> {
         .context("Creating the download client")
 }
 
-fn download(app: &AppHandle, client: &Client, package: &Package, url: &str, dest: &Path) -> Result<()> {
-    let name = dest
-        .file_name()
-        .context("Download has no file name")?
-        .to_string_lossy()
-        .into_owned();
-    emit(app, Some(package.id), format!("Downloading {name}…"));
-    let mut response = client
-        .get(url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| anyhow::anyhow!("Could not download {name} ({error})"))?;
-    ensure!(
-        response.content_length().is_none_or(|bytes| bytes <= MAX_DOWNLOAD),
-        "{name} exceeds the download size limit"
-    );
-    let mut file = fs::File::create(dest).with_context(|| format!("Creating {}", dest.display()))?;
-    let mut buffer = vec![0u8; 128 * 1024];
-    let mut bytes = 0u64;
-    let mut last = Instant::now();
-    loop {
-        let read = response
-            .read(&mut buffer)
-            .map_err(|error| anyhow::anyhow!("Download of {name} failed ({error})"))?;
-        if read == 0 {
+fn cleanup_download_files(part: &Path, archive: Option<&Path>) {
+    let _ = fs::remove_file(part);
+    if let Some(archive) = archive {
+        let _ = fs::remove_file(archive);
+    }
+}
+
+fn download_part(
+    app: &AppHandle,
+    client: &Client,
+    package: &Package,
+    url: &str,
+    part: &Path,
+    display_name: &str,
+) -> Result<()> {
+    let _ = fs::remove_file(part);
+    let result = (|| -> Result<()> {
+        emit(app, Some(package.id), format!("Downloading {display_name}…"));
+        let mut response = client
+            .get(url)
+            .send()
+            .map_err(|error| anyhow::anyhow!("Could not download {display_name} ({error})"))?;
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            "Could not download {display_name} (HTTP {status})"
+        );
+        let expected_len = response.content_length();
+        ensure!(
+            expected_len.is_none_or(|bytes| bytes > 0 && bytes <= MAX_DOWNLOAD),
+            "{display_name} exceeds the download size limit"
+        );
+        let mut file = fs::File::create(part)
+            .with_context(|| format!("Creating {}", part.display()))?;
+        let mut buffer = vec![0u8; 128 * 1024];
+        let mut bytes = 0u64;
+        let mut last = Instant::now();
+        loop {
+            let read = response
+                .read(&mut buffer)
+                .map_err(|error| anyhow::anyhow!("Download of {display_name} failed ({error})"))?;
+            if read == 0 {
+                break;
+            }
+            bytes += read as u64;
+            ensure!(
+                bytes <= MAX_DOWNLOAD,
+                "{display_name} exceeds the download size limit"
+            );
+            file.write_all(&buffer[..read])?;
+            if last.elapsed() >= Duration::from_millis(150) {
+                emit(
+                    app,
+                    Some(package.id),
+                    format!("Downloading {display_name} ({} KB)…", bytes / 1024),
+                );
+                last = Instant::now();
+            }
+        }
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        let written = fs::metadata(part)
+            .with_context(|| format!("Checking downloaded {display_name}"))?
+            .len();
+        ensure!(written > 0, "{display_name} download was empty");
+        ensure!(
+            expected_len.is_none_or(|expected| expected == written),
+            "{display_name} download was incomplete ({written} of {} bytes)",
+            expected_len.unwrap_or(written)
+        );
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(part);
+    }
+    result
+}
+
+/// Verify the downloaded `.part` file against the pinned archive SHA-256 and
+/// rename it to `.zip` before extraction. Any failure removes both files.
+fn finalize_archive(part: &Path, archive: &Path, expected_sha256: &str) -> Result<()> {
+    let result = (|| -> Result<()> {
+        let actual = hash_file(part, MAX_DOWNLOAD)?;
+        ensure!(
+            actual.eq_ignore_ascii_case(expected_sha256),
+            "SHA-256 mismatch for the downloaded archive"
+        );
+        if archive.exists() {
+            fs::remove_file(archive)
+                .with_context(|| format!("Removing old archive {}", archive.display()))?;
+        }
+        fs::rename(part, archive)
+            .with_context(|| format!("Renaming {} to {}", part.display(), archive.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        cleanup_download_files(part, Some(archive));
+    }
+    result
+}
+
+fn download_archive(
+    app: &AppHandle,
+    client: &Client,
+    package: &Package,
+    url: &str,
+    expected_sha256: &str,
+    staging: &Path,
+) -> Result<PathBuf> {
+    let part = staging.join("archive.part");
+    let archive = staging.join("archive.zip");
+    cleanup_download_files(&part, Some(&archive));
+    let result = (|| -> Result<PathBuf> {
+        download_part(
+            app,
+            client,
+            package,
+            url,
+            &part,
+            &format!("{} archive", package.name),
+        )?;
+        finalize_archive(&part, &archive, expected_sha256)?;
+        Ok(archive.clone())
+    })();
+    if result.is_err() {
+        cleanup_download_files(&part, Some(&archive));
+    }
+    result
+}
+
+fn download_verified_file(
+    app: &AppHandle,
+    client: &Client,
+    package: &Package,
+    url: &str,
+    dest: &Path,
+    member: &Member,
+    staging: &Path,
+) -> Result<PathBuf> {
+    let part = staging.join(format!("{}.part", member.name));
+    cleanup_download_files(&part, Some(dest));
+    let result = (|| -> Result<PathBuf> {
+        download_part(app, client, package, url, &part, member.name)?;
+        let meta = fs::metadata(&part)
+            .with_context(|| format!("Checking downloaded {}", member.name))?;
+        ensure!(meta.is_file() && meta.len() > 0, "Downloaded {} is empty", member.name);
+        ensure!(
+            matches(&part, member),
+            "SHA-256 mismatch for downloaded {}",
+            member.name
+        );
+        fs::rename(&part, dest)
+            .with_context(|| format!("Finalizing downloaded {}", member.name))?;
+        Ok(dest.to_path_buf())
+    })();
+    if result.is_err() {
+        cleanup_download_files(&part, Some(dest));
+    }
+    result
+}
+
+fn normalize_zip_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// Extract one required member from a zip/nupkg archive into a staging file.
+/// Matches the exact path or a nested path ending in the expected source path.
+/// Returns `Ok(false)` when the archive does not contain that member.
+fn extract_zip_member(archive: &Path, source: &str, dest: &Path) -> Result<bool> {
+    let file = fs::File::open(archive)
+        .with_context(|| format!("Opening archive {}", archive.display()))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .with_context(|| format!("Reading archive {}", archive.display()))?;
+    let wanted = normalize_zip_path(source);
+    let suffix = format!("/{wanted}");
+    let mut exact = None;
+    let mut nested = None;
+    for index in 0..zip.len() {
+        let name = {
+            let entry = zip
+                .by_index_raw(index)
+                .with_context(|| format!("Reading archive {}", archive.display()))?;
+            entry.name().to_owned()
+        };
+        let normalized = normalize_zip_path(&name);
+        if normalized == wanted {
+            exact = Some(index);
             break;
         }
-        bytes += read as u64;
-        ensure!(bytes <= MAX_DOWNLOAD, "{name} exceeds the download size limit");
-        file.write_all(&buffer[..read])?;
-        if last.elapsed() >= Duration::from_millis(150) {
-            emit(
-                app,
-                Some(package.id),
-                format!("Downloading {name} ({} KB)…", bytes / 1024),
-            );
-            last = Instant::now();
+        if nested.is_none() && normalized.ends_with(&suffix) {
+            nested = Some(index);
         }
     }
-    file.flush()?;
-    Ok(())
-}
-
-fn source_path(dir: &Path, source: &str) -> PathBuf {
-    source.split('/').fold(dir.to_path_buf(), |path, part| path.join(part))
-}
-
-#[cfg(windows)]
-fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    fs::create_dir_all(dest)?;
-    let archive = archive.display().to_string().replace('\'', "''");
-    let dest = dest.display().to_string().replace('\'', "''");
-    let script = format!(
-        "Expand-Archive -LiteralPath '{archive}' -DestinationPath '{dest}' -Force"
-    );
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(0x0800_0000)
-        .output()
-        .context("Starting PowerShell to extract the archive")?;
+    let Some(index) = exact.or(nested) else {
+        return Ok(false);
+    };
+    let mut entry = zip
+        .by_index(index)
+        .with_context(|| format!("Reading archive {}", archive.display()))?;
+    ensure!(!entry.is_dir(), "Archive entry {source} is a folder, not a file");
+    ensure!(entry.size() > 0, "Archive entry {source} is empty");
     ensure!(
-        output.status.success(),
-        "Could not extract {}: {}",
-        archive,
-        String::from_utf8_lossy(&output.stderr).trim()
+        entry.size() <= MAX_DOWNLOAD,
+        "Archive entry {source} exceeds the size limit"
     );
-    Ok(())
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = fs::File::create(dest)
+        .with_context(|| format!("Creating extracted file {}", dest.display()))?;
+    let mut limited = (&mut entry).take(MAX_DOWNLOAD + 1);
+    let copied = std::io::copy(&mut limited, &mut out)
+        .with_context(|| format!("Extracting {source} from {}", archive.display()))?;
+    out.flush()?;
+    ensure!(
+        copied > 0 && copied <= MAX_DOWNLOAD,
+        "Archive entry {source} is empty or exceeds the size limit"
+    );
+    Ok(true)
 }
 
-#[cfg(not(windows))]
-fn extract_archive(_archive: &Path, _dest: &Path) -> Result<()> {
-    bail!("Archive extraction is supported on Windows only.")
+fn is_zip_archive(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(&magic, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
 }
 
 fn place(source: &Path, dest: &Path) -> Result<()> {
+    let meta = fs::metadata(source)
+        .with_context(|| format!("Checking {}", source.display()))?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "Runtime file is missing or empty: {}",
+        source.display()
+    );
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
     let part = dest.with_extension("part");
-    fs::copy(source, &part).with_context(|| format!("Copying {}", source.display()))?;
-    if dest.exists() {
-        fs::remove_file(dest).with_context(|| format!("Replacing {}", dest.display()))?;
+    let result = (|| -> Result<()> {
+        fs::copy(source, &part).with_context(|| format!("Copying {}", source.display()))?;
+        if dest.exists() {
+            fs::remove_file(dest).with_context(|| format!("Replacing {}", dest.display()))?;
+        }
+        fs::rename(&part, dest).with_context(|| format!("Installing {}", dest.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
     }
-    fs::rename(&part, dest).with_context(|| format!("Installing {}", dest.display()))?;
-    Ok(())
+    result
 }
 
 fn install_package(
@@ -374,7 +568,8 @@ fn install_package(
 ) -> Result<()> {
     let dir = runtimes.join(package.folder);
     fs::create_dir_all(&dir)?;
-    let staging = tempfile::tempdir_in(runtimes)?;
+    // Keep all temporary downloads and extraction work outside the runtimes folder.
+    let staging = tempfile::tempdir().context("Creating the runtime staging folder")?;
     let current = status(runtimes, package);
     if !force && current.status == State::Verified {
         return Ok(());
@@ -396,18 +591,24 @@ fn install_package(
     }
     needed.sort_by_key(|member| member.name);
     match &package.source {
-        Source::Archive { url } => {
-            let archive = staging.path().join("archive.part");
-            download(app, client, package, url, &archive)?;
+        Source::Archive { url, sha256 } => {
+            let archive = download_archive(app, client, package, url, sha256, staging.path())?;
             emit(app, Some(package.id), format!("Extracting {}…", package.name));
             let extracted = staging.path().join("extracted");
-            extract_archive(&archive, &extracted)?;
+            fs::create_dir_all(&extracted)?;
             for member in &needed {
-                let source = source_path(&extracted, member.source);
+                let source = extracted.join(member.name);
                 ensure!(
-                    source.is_file(),
+                    extract_zip_member(&archive, member.source, &source)?,
                     "The archive does not contain {}",
                     member.source
+                );
+                let meta = fs::metadata(&source)
+                    .with_context(|| format!("Checking extracted {}", member.name))?;
+                ensure!(
+                    meta.is_file() && meta.len() > 0,
+                    "Extracted {} is empty",
+                    member.name
                 );
                 ensure!(
                     matches(&source, member),
@@ -420,13 +621,16 @@ fn install_package(
         Source::Files { base } => {
             for member in &needed {
                 let file = staging.path().join(member.name);
-                download(app, client, package, &format!("{base}/{}", member.source), &file)?;
-                ensure!(
-                    matches(&file, member),
-                    "SHA-256 mismatch for downloaded {}",
-                    member.name
-                );
-                place(&file, &dir.join(member.name))?;
+                let downloaded = download_verified_file(
+                    app,
+                    client,
+                    package,
+                    &format!("{base}/{}", member.source),
+                    &file,
+                    member,
+                    staging.path(),
+                )?;
+                place(&downloaded, &dir.join(member.name))?;
             }
         }
     }
@@ -436,6 +640,7 @@ fn install_package(
 /// Download and install every missing or mismatched runtime file.
 pub fn download_all(app: &AppHandle, runtimes: &Path) -> Result<RuntimeAudit> {
     fs::create_dir_all(runtimes)?;
+    cleanup_stale_staging(runtimes);
     let client = client()?;
     let mut errors = Vec::new();
     for package in PACKAGES {
@@ -456,6 +661,7 @@ pub fn download_all(app: &AppHandle, runtimes: &Path) -> Result<RuntimeAudit> {
 pub fn download_one(app: &AppHandle, runtimes: &Path, id: &str, force: bool) -> Result<RuntimeAudit> {
     let package = package(id)?;
     fs::create_dir_all(runtimes)?;
+    cleanup_stale_staging(runtimes);
     let client = client()?;
     let result = install_package(app, &client, runtimes, package, force);
     emit(app, None, "");
@@ -468,9 +674,11 @@ pub fn download_one(app: &AppHandle, runtimes: &Path, id: &str, force: bool) -> 
 pub fn import(app: &AppHandle, runtimes: &Path, id: &str, files: &[PathBuf]) -> Result<RuntimeAudit> {
     let package = package(id)?;
     ensure!(!files.is_empty(), "Choose at least one runtime file.");
+    fs::create_dir_all(runtimes)?;
+    cleanup_stale_staging(runtimes);
     let dir = runtimes.join(package.folder);
     fs::create_dir_all(&dir)?;
-    let staging = tempfile::tempdir_in(runtimes)?;
+    let staging = tempfile::tempdir().context("Creating the runtime staging folder")?;
     for (index, file) in files.iter().enumerate() {
         let display = file
             .file_name()
@@ -487,17 +695,22 @@ pub fn import(app: &AppHandle, runtimes: &Path, id: &str, files: &[PathBuf]) -> 
             place(file, &dir.join(member.name))?;
             continue;
         }
-        let lower = display.to_ascii_lowercase();
-        if lower.ends_with(".zip") || lower.ends_with(".nupkg") {
+        if is_zip_archive(file) {
             let extracted = staging.path().join(format!("import-{index}"));
-            extract_archive(file, &extracted)?;
+            fs::create_dir_all(&extracted)?;
             let mut imported = false;
             for member in package.members {
-                let source = source_path(&extracted, member.source);
-                if source.is_file() && matches(&source, member) {
-                    place(&source, &dir.join(member.name))?;
-                    imported = true;
+                let source = extracted.join(member.name);
+                if !extract_zip_member(file, member.source, &source)? {
+                    continue;
                 }
+                let meta = fs::metadata(&source)
+                    .with_context(|| format!("Checking imported {}", member.name))?;
+                if !meta.is_file() || meta.len() == 0 || !matches(&source, member) {
+                    continue;
+                }
+                place(&source, &dir.join(member.name))?;
+                imported = true;
             }
             ensure!(
                 imported,
@@ -551,5 +764,57 @@ mod tests {
         assert!(missing.contains(&"Direct3D 12 Agility SDK"));
         assert!(missing.contains(&"AMD FidelityFX (FSR)"));
         assert!(!missing.contains(&"SDL3"));
+    }
+
+    #[test]
+    fn archive_extraction_handles_nested_entries_and_part_rename() {
+        use std::io::Cursor;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file("pkg/nested/build/native/bin/x64/D3D12Core.dll", options)
+                .unwrap();
+            writer.write_all(b"nested dll").unwrap();
+            writer
+                .start_file("pkg/nested/LICENSE.txt", options)
+                .unwrap();
+            writer.write_all(b"license").unwrap();
+            writer.finish().unwrap();
+        }
+        let bytes = buffer.into_inner();
+
+        // Download pipeline: verify archive.part, then rename to archive.zip.
+        let part = temp.path().join("archive.part");
+        fs::write(&part, &bytes).unwrap();
+        let digest = hash_file(&part, MAX_DOWNLOAD).unwrap();
+        let archive = temp.path().join("archive.zip");
+        finalize_archive(&part, &archive, &digest).unwrap();
+        assert!(!part.exists());
+        assert!(archive.is_file());
+
+        // Nested archive folder is matched by the required trailing path.
+        let extracted = temp.path().join("extracted").join("D3D12Core.dll");
+        assert!(
+            extract_zip_member(&archive, "build/native/bin/x64/D3D12Core.dll", &extracted).unwrap()
+        );
+        assert_eq!(fs::read(&extracted).unwrap(), b"nested dll");
+        assert!(
+            !extract_zip_member(&archive, "missing/Other.dll", &temp.path().join("none.dll"))
+                .unwrap()
+        );
+
+        // A SHA-256 mismatch removes the .part and does not create archive.zip.
+        let bad_part = temp.path().join("bad.part");
+        fs::write(&bad_part, &bytes).unwrap();
+        let bad_archive = temp.path().join("bad.zip");
+        let error = finalize_archive(&bad_part, &bad_archive, &"0".repeat(64)).unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert!(!bad_part.exists());
+        assert!(!bad_archive.exists());
     }
 }
