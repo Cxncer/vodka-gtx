@@ -19,13 +19,14 @@ import {
   isValidEnvValue,
   isValidUpdateRepo,
   parentFolder,
+  parseLaunchOverrides,
   releaseSummary,
   validateConfig,
   validateGtxEnv,
 } from '../src/gtx.ts'
 
-test('defaults target vodka.exe.smooth2 with FSR and frame generation off', () => {
-  assert.equal(DEFAULT_CORE_EXE, 'vodka.exe.smooth2')
+test('defaults target vodka.exe with FSR and frame generation off', () => {
+  assert.equal(DEFAULT_CORE_EXE, 'vodka.exe')
   const gtx = defaultGtxSettings()
   assert.equal(gtx.explicitCore, false)
   assert.equal(gtx.runtimeDir, '')
@@ -36,7 +37,7 @@ test('defaults target vodka.exe.smooth2 with FSR and frame generation off', () =
   assert.equal(gtx.updateRepo, DEFAULT_UPDATE_REPO)
 })
 
-test('all seven LARP toggles are exposed with unique env names', () => {
+test('all eight LARP toggles are exposed with unique env names', () => {
   assert.deepEqual(GTX_ENV_KEYS, [
     'LARP_MESH_SCOPED_BARRIERS',
     'LARP_AMBIENT_PROBE_GRID',
@@ -45,8 +46,9 @@ test('all seven LARP toggles are exposed with unique env names', () => {
     'LARP_SKIP_SHADOW_MESH',
     'LARP_TOPOLOGY_QUADS',
     'LARP_ALIAS_SHARE',
+    'LARP_ASYNC_COMPUTE',
   ])
-  assert.equal(new Set(GTX_ENV_KEYS).size, 7)
+  assert.equal(new Set(GTX_ENV_KEYS).size, 8)
   for (const toggle of GTX_ENV_TOGGLES) {
     assert.equal(toggle.options[0].value, '', 'first option is unset')
     assert.ok(toggle.options.some(option => option.value !== ''), toggle.env)
@@ -136,6 +138,28 @@ test('update version comparison is numeric and ignores a v prefix', () => {
   assert.equal(isNewerVersion('0.1.0', 'not-a-version'), false)
   assert.equal(releaseSummary('# Title\n\n- Adds GTX tuning', 'Fallback'), 'Adds GTX tuning')
   assert.equal(releaseSummary('', 'Fallback'), 'Fallback')
+})
+
+test('launch command parses KEY=VALUE overrides and reports malformed entries', () => {
+  assert.deepEqual(parseLaunchOverrides(''), { entries: [], error: '' })
+  assert.deepEqual(parseLaunchOverrides(' , , '), { entries: [], error: '' })
+  assert.deepEqual(
+    parseLaunchOverrides(' LARP_PROMOTE_BINDINGS=0 ,, LARP_ALIAS_SHARE=0 '),
+    { entries: [['LARP_PROMOTE_BINDINGS', '0'], ['LARP_ALIAS_SHARE', '0']], error: '' },
+  )
+  assert.match(parseLaunchOverrides('LARP_OK=1, not a pair').error, /Malformed entry/)
+  assert.match(parseLaunchOverrides('=1').error, /key must not be empty/)
+  assert.match(parseLaunchOverrides('1BAD=1').error, /Malformed key/)
+  assert.equal(parseLaunchOverrides('LARP_SPACED = yes ').entries[0][1], 'yes')
+})
+
+test('async compute toggle has unset, 1 and 0 choices', () => {
+  const toggle = GTX_ENV_TOGGLES.find(t => t.env === 'LARP_ASYNC_COMPUTE')
+  assert.ok(toggle)
+  assert.deepEqual(toggle.options.map(option => option.value), ['', '1', '0'])
+  assert.equal(isValidEnvValue(toggle.key, '1'), true)
+  assert.equal(isValidEnvValue(toggle.key, '0'), true)
+  assert.equal(isValidEnvValue(toggle.key, '2'), false)
 })
 
 test('credits name SKUZA, cgz12345 and Cxncer with clear roles', () => {

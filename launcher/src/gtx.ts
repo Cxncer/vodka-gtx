@@ -1,7 +1,7 @@
 // Pure rules for the Vodka GTX launcher. No DOM or Tauri imports, so Node tests
 // can run this file directly.
 
-export const DEFAULT_CORE_EXE = 'vodka.exe.smooth2'
+export const DEFAULT_CORE_EXE = 'vodka.exe'
 export const LEGACY_CORE_EXES = ['vodka.exe', 'larp.exe'] as const
 export const GAME_EXE = 'game_scarlett_master.exe'
 export const DEFAULT_UPDATE_REPO = 'Cxncer/vodka-gtx'
@@ -37,6 +37,7 @@ export interface GtxEnv {
   skipShadowMesh: string
   topologyQuads: string
   aliasShare: string
+  asyncCompute: string
 }
 
 export type GtxEnvKey = keyof GtxEnv
@@ -127,6 +128,13 @@ export const GTX_ENV_TOGGLES: GtxEnvToggle[] = [
     description: 'Share aliased memory slabs on the card.',
     options: onOff,
   },
+  {
+    key: 'asyncCompute',
+    env: 'LARP_ASYNC_COMPUTE',
+    label: 'Async compute',
+    description: 'Use the asynchronous compute queue for compute work.',
+    options: onOff,
+  },
 ]
 
 export const GTX_ENV_KEYS: string[] = GTX_ENV_TOGGLES.map(t => t.env)
@@ -157,6 +165,7 @@ export interface GtxSettings {
   checkOnStartup: boolean
   updateRepo: string
   explicitCore: boolean
+  launchOverrides: string
 }
 
 export interface Paths {
@@ -232,7 +241,36 @@ export function emptyGtxEnv(): GtxEnv {
     skipShadowMesh: '',
     topologyQuads: '',
     aliasShare: '',
+    asyncCompute: '',
   }
+}
+
+export interface LaunchOverrides {
+  entries: [string, string][]
+  error: string
+}
+
+/** Parse comma-separated KEY=VALUE overrides. Empty segments are skipped. */
+export function parseLaunchOverrides(raw: string): LaunchOverrides {
+  const entries: [string, string][] = []
+  for (const segment of raw.split(',')) {
+    const piece = segment.trim()
+    if (!piece) continue
+    const eq = piece.indexOf('=')
+    if (eq < 0) {
+      return { entries: [], error: `Malformed entry "${piece}". Use KEY=VALUE pairs separated by commas.` }
+    }
+    const key = piece.slice(0, eq).trim()
+    const value = piece.slice(eq + 1).trim()
+    if (!key) {
+      return { entries: [], error: `Malformed entry "${piece}". The key must not be empty.` }
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      return { entries: [], error: `Malformed key "${key}" in "${piece}". Use letters, digits and underscores.` }
+    }
+    entries.push([key, value])
+  }
+  return { entries, error: '' }
 }
 
 export function defaultGtxSettings(): GtxSettings {
@@ -244,6 +282,7 @@ export function defaultGtxSettings(): GtxSettings {
     checkOnStartup: true,
     updateRepo: DEFAULT_UPDATE_REPO,
     explicitCore: false,
+    launchOverrides: '',
   }
 }
 

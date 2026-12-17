@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
-pub const DEFAULT_CORE_EXE: &str = "vodka.exe.smooth2";
+pub const DEFAULT_CORE_EXE: &str = "vodka.exe";
 pub const DEFAULT_UPDATE_REPO: &str = "Cxncer/vodka-gtx";
 pub const CONFIG_NAME: &str = "launcher-config.json";
 
@@ -86,6 +86,7 @@ pub struct GtxEnv {
     pub skip_shadow_mesh: String,
     pub topology_quads: String,
     pub alias_share: String,
+    pub async_compute: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -93,7 +94,7 @@ pub struct GtxEnv {
 pub struct GtxSettings {
     pub env: GtxEnv,
     /// Folder that holds the runtime files and the target executable. Kept when
-    /// the user resets the target to the default `vodka.exe.smooth2`.
+    /// the user resets the target to the default `vodka.exe`.
     pub runtime_dir: PathBuf,
     /// "fsr" (default) or "off" (title TAAU).
     pub upscaler: String,
@@ -103,6 +104,8 @@ pub struct GtxSettings {
     pub update_repo: String,
     /// True only after the user picks a specific executable in the UI.
     pub explicit_core: bool,
+    /// Raw comma-separated KEY=VALUE environment overrides from the Launch Command card.
+    pub launch_overrides: String,
 }
 
 impl Default for GtxSettings {
@@ -115,6 +118,7 @@ impl Default for GtxSettings {
             check_on_startup: true,
             update_repo: DEFAULT_UPDATE_REPO.into(),
             explicit_core: false,
+            launch_overrides: String::new(),
         }
     }
 }
@@ -195,9 +199,10 @@ pub fn initial(base: &Path) -> Config {
         dirs.push(game_dir.clone());
     }
     let mut names = vec![PathBuf::from(DEFAULT_CORE_EXE)];
-    names.push(PathBuf::from("vodka.exe"));
-    names.push(PathBuf::from("bin").join("vodka.exe"));
+    names.push(PathBuf::from("bin").join(DEFAULT_CORE_EXE));
     names.push(PathBuf::from("larp.exe"));
+    names.push(PathBuf::from("vodka.exe.smooth"));
+    names.push(PathBuf::from("vodka.exe.smooth2"));
     let larp_exe = find_file(&dirs, &names).unwrap_or_else(|| base.join(DEFAULT_CORE_EXE));
     let runtime_hint = larp_exe
         .parent()
@@ -277,14 +282,16 @@ pub fn is_core_file_name(path: &Path) -> bool {
 fn is_legacy_default_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe"))
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("larp.exe") || name.eq_ignore_ascii_case("vodka.exe.smooth2")
+        })
 }
 
 /// Pick the executable for UI display or launch. Order:
 /// 1. Explicit override chosen by the user (`gtx.explicitCore`).
 /// 2. A saved non-legacy executable such as `vodka.exe.smooth` or a custom name.
-/// 3. `vodka.exe.smooth2` in the launcher folder, saved folder, cwd or game folder.
-/// 4. Legacy `vodka.exe` / `larp.exe` as a fallback only.
+/// 3. `vodka.exe` in the launcher folder, saved folder, cwd or game folder.
+/// 4. Legacy `larp.exe` as a fallback only.
 pub fn resolve_core_path(config: &Config, base: &Path) -> PathBuf {
     let saved = &config.paths.larp_exe;
     if config.gtx.explicit_core && !saved.as_os_str().is_empty() {
@@ -309,7 +316,11 @@ pub fn resolve_core_path(config: &Config, base: &Path) -> PathBuf {
     if !config.paths.game_dir.as_os_str().is_empty() {
         dirs.push(config.paths.game_dir.clone());
     }
-    let names = vec![PathBuf::from(DEFAULT_CORE_EXE), PathBuf::from("vodka.exe"), PathBuf::from("bin").join("vodka.exe"), PathBuf::from("larp.exe")];
+    let names = vec![
+        PathBuf::from(DEFAULT_CORE_EXE),
+        PathBuf::from("bin").join(DEFAULT_CORE_EXE),
+        PathBuf::from("larp.exe"),
+    ];
     if let Some(found) = find_file(&dirs, &names) {
         return found;
     }
@@ -398,7 +409,7 @@ impl Config {
             );
         }
     } else if self.gtx.explicit_core {
-        bail!("Choose the VODKA GTX executable or reset to vodka.exe.smooth2.");
+        bail!("Choose the VODKA GTX executable or reset to vodka.exe.");
     }
     for (label, path) in [
         ("data", &self.paths.data_dir),
@@ -495,42 +506,43 @@ mod tests {
     }
 
     #[test]
-    fn initial_defaults_to_smooth2_when_it_exists() {
+    fn initial_defaults_to_vodka_exe_when_it_exists() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        touch(&base.join("vodka.exe"));
         touch(&base.join(DEFAULT_CORE_EXE));
+        touch(&base.join("vodka.exe.smooth2"));
         let config = initial(base);
-        assert_eq!(config.paths.larp_exe, base.join(DEFAULT_CORE_EXE));
+        assert_eq!(config.paths.larp_exe, base.join("vodka.exe"));
         assert_eq!(config.gtx.env, GtxEnv::default());
         assert_eq!(config.gtx.upscaler, "fsr");
         assert_eq!(config.gtx.explicit_core, false);
     }
 
     #[test]
-    fn resolve_prefers_smooth2_unless_user_chose_another_binary() {
+    fn resolve_prefers_vodka_exe_unless_user_chose_another_binary() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        touch(&base.join("vodka.exe"));
         touch(&base.join(DEFAULT_CORE_EXE));
+        touch(&base.join("vodka.exe.smooth2"));
         let mut config = Config {
             paths: Paths {
-                larp_exe: base.join("vodka.exe"),
+                // An old default save of smooth2 falls back to vodka.exe.
+                larp_exe: base.join("vodka.exe.smooth2"),
                 ..Default::default()
             },
             ..Default::default()
         };
-        assert_eq!(resolve_core_path(&config, base), base.join(DEFAULT_CORE_EXE));
+        assert_eq!(resolve_core_path(&config, base), base.join("vodka.exe"));
 
         // A saved `.smooth` (not the legacy default name) stays selected.
         touch(&base.join("vodka.exe.smooth"));
         config.paths.larp_exe = base.join("vodka.exe.smooth");
         assert_eq!(resolve_core_path(&config, base), base.join("vodka.exe.smooth"));
 
-        // Explicit override is always respected, even for vodka.exe.
-        config.paths.larp_exe = base.join("vodka.exe");
+        // Explicit override is always respected, even for smooth2.
+        config.paths.larp_exe = base.join("vodka.exe.smooth2");
         config.gtx.explicit_core = true;
-        assert_eq!(resolve_core_path(&config, base), base.join("vodka.exe"));
+        assert_eq!(resolve_core_path(&config, base), base.join("vodka.exe.smooth2"));
     }
 
     #[test]
@@ -610,8 +622,8 @@ mod tests {
             },
             ..Default::default()
         };
-        // Legacy saved name resolves to smooth2 beside the runtime.
-        assert_eq!(resolve_core_path(&config, &launcher), runtime.join(DEFAULT_CORE_EXE));
+        // Legacy saved name resolves to vodka.exe beside the runtime.
+        assert_eq!(resolve_core_path(&config, &launcher), runtime.join("vodka.exe"));
         // Simulate "Use default": explicit override off and larpExe cleared.
         config.gtx.explicit_core = false;
         config.paths.larp_exe = PathBuf::new();

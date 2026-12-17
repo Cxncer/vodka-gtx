@@ -3,22 +3,25 @@
 mod config;
 mod gtx;
 mod runner;
+mod settings;
 mod updates;
 
 use std::{
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
 use config::Config;
-use runner::Runner;
+use runner::{PrepareRunner, Runner};
 
 #[derive(Clone)]
 struct Launcher {
     base: PathBuf,
     runner: Runner,
+    prepare: PrepareRunner,
 }
 
 #[derive(Serialize)]
@@ -98,6 +101,13 @@ fn load_config(base: &Path) -> (Config, Option<String>) {
     }
 }
 
+/// Resolve the executable and build the Play command with the current config.
+fn play_command(config: &mut Config, base: &Path) -> anyhow::Result<std::process::Command> {
+    normalize_runtime_dir(config, base);
+    let exe = config::resolve_core_exe(config, base)?;
+    gtx::build_play_command(config, &exe, base)
+}
+
 fn target_status(config: &Config, base: &Path) -> TargetStatus {
     let status = config::target_status(config, base);
     TargetStatus {
@@ -169,10 +179,33 @@ fn check_path(key: String, path: String) -> Reply<()> {
 #[tauri::command]
 fn start_game(app: AppHandle, state: State<'_, Launcher>, mut config: Config) -> Reply<()> {
     reply((|| {
-        normalize_runtime_dir(&mut config, &state.base);
-        config.validate()?;
-        let exe = config::resolve_core_exe(&config, &state.base)?;
-        let command = gtx::build_play_command(&config, &exe, &state.base)?;
+        if state.prepare.busy() {
+            anyhow::bail!("Locked while preparing shaders.");
+        }
+        let command = play_command(&mut config, &state.base)?;
+        state.runner.start(app, command)
+    })())
+}
+
+/// Stop any running game process, wait for it to exit, then start a fresh one
+/// with the current Launch Command overrides.
+#[tauri::command]
+fn relaunch_game(app: AppHandle, state: State<'_, Launcher>, mut config: Config) -> Reply<()> {
+    reply((|| {
+        if state.prepare.busy() {
+            anyhow::bail!("Locked while preparing shaders.");
+        }
+        let command = play_command(&mut config, &state.base)?;
+        if state.runner.busy() {
+            state.runner.stop()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while state.runner.busy() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            if state.runner.busy() {
+                anyhow::bail!("The running game did not stop in time.");
+            }
+        }
         state.runner.start(app, command)
     })())
 }
@@ -180,6 +213,25 @@ fn start_game(app: AppHandle, state: State<'_, Launcher>, mut config: Config) ->
 #[tauri::command]
 fn stop_game(state: State<'_, Launcher>) -> Reply<()> {
     reply(state.runner.stop())
+}
+
+#[tauri::command]
+fn start_prepare_shaders(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    mut config: Config,
+) -> Reply<()> {
+    reply((|| {
+        normalize_runtime_dir(&mut config, &state.base);
+        let exe = config::resolve_core_exe(&config, &state.base)?;
+        let command = gtx::build_prepare_command(&config, &exe, &state.base)?;
+        state.prepare.start(app, command)
+    })())
+}
+
+#[tauri::command]
+fn cancel_prepare_shaders(state: State<'_, Launcher>) -> Reply<()> {
+    reply(state.prepare.stop())
 }
 
 #[tauri::command]
@@ -202,6 +254,31 @@ fn open_folder(path: String) -> Reply<()> {
     reply(updates::open_folder(Path::new(&path)))
 }
 
+/// Resolved `<data>\7952987A\settings.ini` path for the current config.
+fn settings_path_for(state: &State<'_, Launcher>) -> PathBuf {
+    let (mut config, _) = load_config(&state.base);
+    normalize_runtime_dir(&mut config, &state.base);
+    let exe = config::resolve_core_path(&config, &state.base);
+    let paths = gtx::runtime_paths(&config, &exe, &state.base);
+    settings::settings_path(&paths.data_dir)
+}
+
+#[tauri::command]
+fn read_game_settings(state: State<'_, Launcher>) -> Reply<settings::GameSettings> {
+    reply(settings::read_at(&settings_path_for(&state)))
+}
+
+/// Write one [picture] or [untested] key into settings.ini. LARP_* environment
+/// variables are not injected for these keys, so F10 stays live.
+#[tauri::command]
+fn write_game_setting(
+    state: State<'_, Launcher>,
+    key: String,
+    value: String,
+) -> Reply<settings::GameSettings> {
+    reply(settings::write_at(&settings_path_for(&state), &key, &value))
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -209,6 +286,7 @@ fn main() {
             app.manage(Launcher {
                 base: base_dir(),
                 runner: Runner::default(),
+                prepare: PrepareRunner::default(),
             });
             Ok(())
         })
@@ -217,10 +295,15 @@ fn main() {
             save_config,
             check_path,
             start_game,
+            relaunch_game,
             stop_game,
+            start_prepare_shaders,
+            cancel_prepare_shaders,
             check_update,
             open_url,
             open_folder,
+            read_game_settings,
+            write_game_setting,
         ])
         .run(tauri::generate_context!())
         .expect("Vodka GTX launcher failed to start");

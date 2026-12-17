@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
   CONSOLE_CHOICES,
@@ -14,16 +15,26 @@ import {
   isCoreFileName,
   isValidUpdateRepo,
   parentFolder,
+  parseLaunchOverrides,
   releaseSummary,
   validateConfig,
   type Bootstrap,
   type Config,
   type GtxEnvKey,
   type GtxEnvOption,
+  type LaunchOverrides,
   type SaveResult,
   type TargetStatus,
   type UpdateInfo,
 } from './gtx.ts'
+import {
+  GAME_SETTINGS,
+  GAME_SETTING_GROUPS,
+  currentSettingValue,
+  settingOptions,
+  type GameSettingDef,
+  type GameSettingsSnapshot,
+} from './gameSettings.ts'
 import './styles.css'
 
 interface LogLine {
@@ -37,14 +48,23 @@ interface ProcessStatus {
   message: string
 }
 
-type Tab = 'launch' | 'graphics' | 'about'
+interface PrepareStatus {
+  running: boolean
+  code: number | null
+  message: string
+  done: number | null
+  total: number | null
+}
+
+type Tab = 'launch' | 'graphics' | 'larp' | 'about'
 type Theme = 'light' | 'dark'
 
 const THEME_KEY = 'vodka-gtx-theme'
 
 const NAV_TABS: { id: Tab; label: string }[] = [
   { id: 'launch', label: 'Launch' },
-  { id: 'graphics', label: 'Graphics & LARP' },
+  { id: 'graphics', label: 'Graphics' },
+  { id: 'larp', label: 'LARP Toggles' },
   { id: 'about', label: 'Paths & About' },
 ]
 
@@ -67,6 +87,16 @@ let updateMessage = ''
 let updateError = false
 let activeTab: Tab = 'launch'
 let consoleOpen = true
+let gameSettings: GameSettingsSnapshot | null = null
+let gameSettingsError = ''
+let gameSettingsLoading = false
+let preparing = false
+let prepareMessage = 'Idle.'
+let prepareDone: number | null = null
+let prepareTotal: number | null = null
+let prepareStartedAt: number | null = null
+let prepareElapsedMs = 0
+let prepareTimer: number | null = null
 
 function loadTheme(): Theme {
   try {
@@ -110,7 +140,7 @@ function displayedCorePath(): string {
 }
 
 function targetBadge(): string {
-  if (target.exists && target.isDefault) return '<span class="badge ok">Default target: vodka.exe.smooth2</span>'
+  if (target.exists && target.isDefault) return '<span class="badge ok">Default target: vodka.exe</span>'
   if (target.exists) return '<span class="badge warn">Explicit override</span>'
   return '<span class="badge bad">Executable not found</span>'
 }
@@ -158,12 +188,72 @@ function consoleCardHtml(): string {
     <div class="card-head">
       <div>
         <h2>Console log</h2>
-        <p class="card-sub">Live output from vodka.exe.smooth2</p>
+        <p class="card-sub">Live output from vodka.exe</p>
       </div>
       <button type="button" class="btn-ghost" data-action="toggle-console" aria-expanded="${consoleOpen}">${consoleOpen ? 'Hide' : 'Show'}</button>
     </div>
     ${body}
   </article>`
+}
+
+function lockIcon(): string {
+  return '<svg class="lock-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.5" rx="1.5" /><path d="M5.4 7V5.2a2.6 2.6 0 0 1 5.2 0V7" /></svg>'
+}
+
+const LOCKED_LABEL = 'Locked while preparing shaders'
+
+function overrideMessageHtml(parsed: LaunchOverrides): string {
+  if (parsed.error) {
+    return `<p class="inline-message bad" id="override-message" role="status">${esc(parsed.error)}</p>`
+  }
+  if (parsed.entries.length) {
+    const list = parsed.entries.map(([key, value]) => `${key}=${value}`).join(', ')
+    const count = parsed.entries.length === 1 ? '1 override' : `${parsed.entries.length} overrides`
+    return `<p class="inline-message ok" id="override-message" role="status">${count} active: <code>${esc(list)}</code></p>`
+  }
+  return '<p class="inline-message" id="override-message" role="status"></p>'
+}
+
+function preparePercent(): number {
+  if (prepareTotal && prepareTotal > 0 && prepareDone != null) {
+    return Math.max(0, Math.min(100, Math.round((prepareDone / prepareTotal) * 100)))
+  }
+  return 0
+}
+
+function prepareCountLabel(): string {
+  if (prepareTotal != null && prepareTotal > 0) {
+    return `${prepareDone ?? 0} / ${prepareTotal} shaders`
+  }
+  if (preparing) return 'Scanning shaders…'
+  return 'No shader count yet'
+}
+
+function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  const mm = String(Math.floor(seconds / 60)).padStart(2, '0')
+  const ss = String(seconds % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
+
+function prepareElapsedMsNow(): number {
+  if (preparing && prepareStartedAt != null) return Date.now() - prepareStartedAt
+  return prepareElapsedMs
+}
+
+function startPrepareTimer(): void {
+  stopPrepareTimer()
+  prepareTimer = window.setInterval(() => {
+    const elapsed = document.getElementById('prepare-elapsed')
+    if (elapsed) elapsed.textContent = formatElapsed(prepareElapsedMsNow())
+  }, 250)
+}
+
+function stopPrepareTimer(): void {
+  if (prepareTimer != null) {
+    window.clearInterval(prepareTimer)
+    prepareTimer = null
+  }
 }
 
 function launchTabHtml(): string {
@@ -177,10 +267,17 @@ function launchTabHtml(): string {
   const statusText = updateInfo?.updateAvailable
     ? `Vodka GTX v${updateInfo.latestVersion} is available — open Paths & About.`
     : updateMessage
+  const locked = preparing
+  const parsedOverrides = parseLaunchOverrides(config.gtx.launchOverrides ?? '')
+  const overrideError = Boolean(parsedOverrides.error)
+  const percent = preparePercent()
+  const indeterminate = preparing && (prepareTotal == null || prepareTotal <= 0)
+  const elapsedText = formatElapsed(prepareElapsedMsNow())
   return `<section class="tab-section">
     <div class="launch-layout">
+      <div class="launch-col">
       <article class="card hero-card">
-        <p class="eyebrow">GTX 1080 Ti · ${esc(resolutionLabel())} · vodka.exe.smooth2</p>
+        <p class="eyebrow">GTX 1080 Ti · ${esc(resolutionLabel())} · vodka.exe</p>
         <h1 class="hero-title">Vodka GTX</h1>
         <div class="profile-chips">
           <span class="chip">${esc(consoleLabel)}</span>
@@ -201,13 +298,13 @@ function launchTabHtml(): string {
           <span class="status-pill ${running ? 'live' : ready ? 'ok' : 'bad'}"><i></i>${esc(readyLabel)}</span>
         </div>
         <div class="launch-actions">
-          <button type="button" class="btn-play" id="play-btn" data-action="play"${running || saveBusy ? ' disabled' : ''}>
+          <button type="button" class="btn-play${locked ? ' locked' : ''}" id="play-btn" data-action="play"${running || saveBusy || locked ? ' disabled' : ''}${locked ? ` title="${LOCKED_LABEL}"` : ''}>
             <span class="btn-play-copy">
               <span class="kicker">Launch</span>
               <span class="btn-play-title">Play</span>
-              <span class="btn-play-sub">vodka.exe.smooth2</span>
+              <span class="btn-play-sub">${locked ? `${lockIcon()} ${LOCKED_LABEL}` : 'vodka.exe'}</span>
             </span>
-            <span class="btn-play-arrow" aria-hidden="true">↗</span>
+            <span class="btn-play-arrow" aria-hidden="true">${locked ? lockIcon() : '↗'}</span>
           </button>
           <button type="button" class="btn-stop" id="stop-btn" data-action="stop"${running ? '' : ' disabled'}>
             <span class="kicker">Process</span>
@@ -217,12 +314,131 @@ function launchTabHtml(): string {
         <p class="process" id="process-message" role="status">${esc(processMessage)}</p>
         <p class="process update-status${updateError ? ' bad' : ''}" id="update-status" role="status">${esc(statusText)}</p>
       </article>
+      <article class="card launch-command-card">
+        <div class="card-head">
+          <div>
+            <h2>Launch Command</h2>
+            <p class="card-sub">Extra environment overrides for Play, Relaunch and Prepare Shaders.</p>
+          </div>
+        </div>
+        <div class="field-group command-field">
+          <label for="launchOverrides">Environment overrides</label>
+          <input id="launchOverrides" type="text" data-gtx="launchOverrides" value="${esc(config.gtx.launchOverrides ?? '')}" placeholder="e.g. LARP_PROMOTE_BINDINGS=0, LARP_ALIAS_SHARE=0" spellcheck="false" autocomplete="off" />
+          <p class="field-hint">Comma-separated KEY=VALUE pairs. They override the LARP Toggles.</p>
+          ${overrideMessageHtml(parsedOverrides)}
+        </div>
+        <div class="actions">
+          <button type="button" class="btn-pill primary relaunch-btn" id="relaunch-btn" data-action="relaunch"${saveBusy || locked || overrideError ? ' disabled' : ''}${locked ? ` title="${LOCKED_LABEL}"` : ''}>
+            ${locked ? `${lockIcon()} Relaunch` : 'Relaunch'}
+          </button>
+          <span class="fineprint relaunch-hint">${locked ? LOCKED_LABEL : 'Stops vodka.exe and starts it again with these overrides.'}</span>
+        </div>
+      </article>
+      </div>
+      <div class="launch-col">
       ${consoleCardHtml()}
+      <article class="card prepare-card">
+        <div class="card-head">
+          <div>
+            <h2>Prepare Shaders</h2>
+            <p class="card-sub">Runs vodka.exe prepare-shaders with the active profile and overrides.</p>
+          </div>
+          <button type="button" class="btn-pill${preparing ? ' danger' : ' primary'}" id="prepare-btn" data-action="${preparing ? 'cancel-prepare' : 'prepare-shaders'}"${!preparing && (saveBusy || overrideError) ? ' disabled' : ''}>
+            ${preparing ? 'Cancel' : 'Prepare Shaders'}
+          </button>
+        </div>
+        <div class="prepare-progress-row">
+          <div class="progress-track${indeterminate ? ' indeterminate' : ''}" id="prepare-progress" role="progressbar" aria-label="Shader preparation progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+            <div class="progress-fill" style="width:${indeterminate ? 35 : percent}%"></div>
+          </div>
+          <span class="prepare-percent" id="prepare-percent">${indeterminate ? '…' : `${percent}%`}</span>
+        </div>
+        <div class="prepare-stats">
+          <span class="prepare-count" id="prepare-count">${esc(prepareCountLabel())}</span>
+          <span class="prepare-elapsed" id="prepare-elapsed" title="Elapsed time">${esc(elapsedText)}</span>
+        </div>
+        <p class="process" id="prepare-message" role="status">${esc(prepareMessage)}</p>
+      </article>
+      </div>
     </div>
   </section>`
 }
 
+function syncStatusHtml(snapshot: GameSettingsSnapshot | null): string {
+  if (gameSettingsError) {
+    return `<p class="status bad" role="status">${esc(gameSettingsError)}</p>`
+  }
+  if (!snapshot) {
+    return '<p class="status" role="status">Loading settings.ini…</p>'
+  }
+  const prefix = snapshot.exists
+    ? 'Synced with'
+    : 'File not found yet. The first change creates'
+  return `<p class="status ${snapshot.exists ? 'ok' : 'warn'}" id="settings-sync-status" role="status" title="${esc(snapshot.path)}">${prefix} <code>${esc(snapshot.path)}</code></p>`
+}
+
+function gameSettingItemHtml(def: GameSettingDef, values: Record<string, string>): string {
+  const current = currentSettingValue(values, def.key)
+  const choices = settingOptions(def, current)
+    .map(choice => `<option value="${esc(choice.value)}"${choice.value === current ? ' selected' : ''}>${esc(choice.label)}</option>`)
+    .join('')
+  const badge = def.restart
+    ? `<span class="restart-badge" title="The game needs a restart to apply this setting: ${esc(def.whenNote)}">Restart</span>`
+    : ''
+  return `<div class="setting-item">
+    <div class="setting-meta">
+      <div class="setting-title-row">
+        <label for="set-${esc(def.key)}">${esc(def.label)}</label>
+        ${badge}
+      </div>
+      <p class="setting-desc">${esc(def.about)}</p>
+      <code class="env-code">[${esc(def.section)}] ${esc(def.key)}</code>
+    </div>
+    <select id="set-${esc(def.key)}" data-setting="${esc(def.key)}" aria-label="${esc(def.label)}">${choices}</select>
+  </div>`
+}
+
 function graphicsTabHtml(): string {
+  const snapshot = gameSettings
+  const values = snapshot?.values ?? {}
+  const groups = GAME_SETTING_GROUPS
+    .filter(group => group.keys.length > 0)
+    .map(group => `<article class="card settings-group">
+      <div class="card-head">
+        <div>
+          <h2>${esc(group.title)}</h2>
+          <p class="card-sub">${esc(group.description)}</p>
+        </div>
+        <span class="version-tag">${group.keys.length} settings</span>
+      </div>
+      <div class="settings-list">
+        ${group.keys.map(key => {
+          const def = GAME_SETTINGS.find(setting => setting.key === key)!
+          return gameSettingItemHtml(def, values)
+        }).join('')}
+      </div>
+    </article>`).join('')
+  return `<section class="tab-section">
+    <header class="section-head">
+      <p class="eyebrow">F10 settings.ini sync</p>
+      <h1>Graphics</h1>
+      <p class="section-sub">Game picture and untested settings from <code>data\\7952987A\\settings.ini</code>. F10 in-game and this tab share the same file.</p>
+    </header>
+    <article class="card settings-toolbar">
+      <div class="card-head">
+        <div>
+          <h2>settings.ini sync</h2>
+          <p class="card-sub">Changes save straight to the game file. These options are not locked by environment variables, so F10 stays live. Marked <span class="restart-badge">Restart</span> settings only apply at the next game start.</p>
+        </div>
+        <button type="button" class="btn-ghost" data-action="reload-settings"${gameSettingsLoading ? ' disabled' : ''}>Reload</button>
+      </div>
+      ${syncStatusHtml(snapshot)}
+    </article>
+    ${groups}
+  </section>`
+}
+
+function larpTabHtml(): string {
   const toggles = GTX_ENV_TOGGLES.map(toggle => `<div class="toggle-item">
     <div class="toggle-meta">
       <span class="toggle-label">${esc(toggle.label)}</span>
@@ -236,8 +452,8 @@ function graphicsTabHtml(): string {
   return `<section class="tab-section">
     <header class="section-head">
       <p class="eyebrow">GTX 1080 Ti environment controls</p>
-      <h1>Graphics &amp; LARP</h1>
-      <p class="section-sub">Profile settings and tuning variables for the game process.</p>
+      <h1>LARP Toggles</h1>
+      <p class="section-sub">Console profile, upscaler defaults and hardware-level LARP_* toggles for the game process.</p>
     </header>
     <article class="card">
       <div class="card-head">
@@ -315,11 +531,11 @@ function aboutTabHtml(): string {
           <p class="field-hint">Folder that contains game_scarlett_master.exe.</p>
         </div>
         <div class="field-group">
-          <label for="coreExe">vodka.exe.smooth2 executable path</label>
+          <label for="coreExe">vodka.exe executable path</label>
           <div class="path-control">
             <input id="coreExe" type="text" readonly value="${esc(corePath)}" title="${esc(corePath)}" />
             <button type="button" class="btn-pill" data-action="browse-exe">Browse…</button>
-            <button type="button" class="btn-pill ghost" data-action="use-default" title="Use vodka.exe.smooth2">Use default</button>
+            <button type="button" class="btn-pill ghost" data-action="use-default" title="Use vodka.exe">Use default</button>
           </div>
           <p class="field-hint">Use the default target or choose another .exe, .exe.smooth or .exe.smooth2 file.</p>
         </div>
@@ -351,7 +567,7 @@ function aboutTabHtml(): string {
             <button type="button" class="btn-pill primary" data-action="check-update"${updating ? ' disabled' : ''}>Check GitHub Release</button>
           </div>
           <div id="update-result">${updateResultHtml()}</div>
-          <p class="fineprint">Reads GitHub release metadata only. It never downloads files or changes <code>vodka.exe.smooth2</code>, <code>vodka.exe.smooth</code> or <code>launcher-config.json</code>.</p>
+          <p class="fineprint">Reads GitHub release metadata only. It never downloads files or changes <code>vodka.exe</code>, <code>vodka.exe.smooth</code> or <code>launcher-config.json</code>.</p>
         </article>
         <article class="card credits-card">
           <div class="card-head">
@@ -370,6 +586,7 @@ function aboutTabHtml(): string {
 
 function contentHtml(): string {
   if (activeTab === 'graphics') return graphicsTabHtml()
+  if (activeTab === 'larp') return larpTabHtml()
   if (activeTab === 'about') return aboutTabHtml()
   return launchTabHtml()
 }
@@ -379,10 +596,10 @@ function render(): void {
   const nextTheme = theme === 'light' ? 'dark' : 'light'
   app.innerHTML = `
     <div class="app-shell">
-      <header class="topbar">
-        <div class="brand">
+      <header class="topbar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
           <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <path d="M4 5l8 14 8-14" />
             </svg>
           </span>
@@ -398,6 +615,17 @@ function render(): void {
             <span>${theme === 'light' ? 'Dark' : 'Light'}</span>
           </button>
         </div>
+        <div class="window-controls">
+          <button type="button" class="window-btn" data-action="window-minimize" aria-label="Minimize" title="Minimize">
+            <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M2 6h8" /></svg>
+          </button>
+          <button type="button" class="window-btn" data-action="window-maximize" aria-label="Maximize or restore" title="Maximize or restore">
+            <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" /></svg>
+          </button>
+          <button type="button" class="window-btn close" data-action="window-close" aria-label="Close" title="Close">
+            <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" /></svg>
+          </button>
+        </div>
       </header>
       ${noticeText ? `<div class="notice${noticeError || boot.notice ? ' error' : ''}" role="status">${esc(noticeText)}</div>` : ''}
       <main class="content">${contentHtml()}</main>
@@ -406,6 +634,46 @@ function render(): void {
   if (logEl) {
     logEl.textContent = logs.join('\n')
     logEl.scrollTop = logEl.scrollHeight
+  }
+}
+
+async function loadGameSettings(renderAfter: boolean): Promise<void> {
+  gameSettingsLoading = true
+  try {
+    gameSettings = await invoke<GameSettingsSnapshot>('read_game_settings')
+    gameSettingsError = ''
+  } catch (error) {
+    gameSettingsError = String(error)
+  } finally {
+    gameSettingsLoading = false
+  }
+  if (renderAfter && activeTab === 'graphics') {
+    const before = document.querySelector<HTMLElement>('.content')
+    const top = before?.scrollTop ?? 0
+    render()
+    const after = document.querySelector<HTMLElement>('.content')
+    if (after) after.scrollTop = top
+  }
+}
+
+async function writeGameSetting(key: string, value: string): Promise<void> {
+  try {
+    gameSettings = await invoke<GameSettingsSnapshot>('write_game_setting', { key, value })
+    gameSettingsError = ''
+    const snapshot = gameSettings
+    const current = document.getElementById('settings-sync-status')
+    if (current) {
+      current.outerHTML = syncStatusHtml(snapshot)
+    } else {
+      const toolbar = document.querySelector<HTMLElement>('.settings-toolbar')
+      if (toolbar) {
+        const holder = document.createElement('div')
+        holder.innerHTML = syncStatusHtml(snapshot)
+        if (holder.firstElementChild) toolbar.appendChild(holder.firstElementChild)
+      }
+    }
+  } catch (error) {
+    setNotice(String(error))
   }
 }
 
@@ -423,9 +691,13 @@ function updateResultHtml(): string {
 
 function updateDynamic(): void {
   const play = document.getElementById('play-btn') as HTMLButtonElement | null
-  if (play) play.disabled = running || saveBusy
+  if (play) play.disabled = running || saveBusy || preparing
   const stop = document.getElementById('stop-btn') as HTMLButtonElement | null
   if (stop) stop.disabled = !running
+  const relaunchBtn = document.getElementById('relaunch-btn') as HTMLButtonElement | null
+  if (relaunchBtn) {
+    relaunchBtn.disabled = saveBusy || preparing || Boolean(parseLaunchOverrides(config.gtx.launchOverrides ?? '').error)
+  }
   const msg = document.getElementById('process-message')
   if (msg) msg.textContent = processMessage
   const log = document.getElementById('log')
@@ -479,7 +751,7 @@ function setNotice(text: string, error = true): void {
 function changeSetting(key: string, value: unknown): void {
   if (key === 'console' || key === 'skipIntro') {
     ;(config.launch as Record<string, unknown>)[key] = value
-  } else if (key === 'upscaler' || key === 'upscalerMode' || key === 'checkOnStartup' || key === 'updateRepo') {
+  } else if (key === 'upscaler' || key === 'upscalerMode' || key === 'checkOnStartup' || key === 'updateRepo' || key === 'launchOverrides') {
     ;(config.gtx as unknown as Record<string, unknown>)[key] = value
   } else if (key.startsWith('env.')) {
     const envKey = key.slice(4) as GtxEnvKey
@@ -566,6 +838,51 @@ async function play(): Promise<void> {
   }
 }
 
+async function launchInputsReady(): Promise<boolean> {
+  await saveQueue
+  const errors = validateConfig(config)
+  if (errors.length) {
+    setNotice(errors[0])
+    return false
+  }
+  const parsed = parseLaunchOverrides(config.gtx.launchOverrides ?? '')
+  if (parsed.error) {
+    setNotice(parsed.error)
+    return false
+  }
+  return true
+}
+
+async function relaunch(): Promise<void> {
+  if (preparing || !(await launchInputsReady())) return
+  try {
+    await invoke('relaunch_game', { config })
+  } catch (error) {
+    processMessage = String(error)
+    pushLog(`[launcher] ${processMessage}`)
+    updateDynamic()
+  }
+}
+
+async function prepareShaders(): Promise<void> {
+  if (preparing || !(await launchInputsReady())) return
+  try {
+    await invoke('start_prepare_shaders', { config })
+  } catch (error) {
+    prepareMessage = String(error)
+    pushLog(`[launcher] ${prepareMessage}`)
+    render()
+  }
+}
+
+async function cancelPrepare(): Promise<void> {
+  try {
+    await invoke('cancel_prepare_shaders')
+  } catch (error) {
+    setNotice(String(error))
+  }
+}
+
 async function stop(): Promise<void> {
   try {
     await invoke('stop_game')
@@ -635,9 +952,22 @@ function wireEvents(): void {
       if (button.dataset.tab) {
         activeTab = button.dataset.tab as Tab
         render()
+        if (activeTab === 'graphics') void loadGameSettings(true)
         return
       }
       switch (button.dataset.action) {
+        case 'reload-settings':
+          await loadGameSettings(true)
+          break
+        case 'window-minimize':
+          await getCurrentWindow().minimize()
+          break
+        case 'window-maximize':
+          await getCurrentWindow().toggleMaximize()
+          break
+        case 'window-close':
+          await getCurrentWindow().close()
+          break
         case 'toggle-theme':
           toggleTheme()
           break
@@ -660,6 +990,15 @@ function wireEvents(): void {
         case 'stop':
           await stop()
           break
+        case 'relaunch':
+          await relaunch()
+          break
+        case 'prepare-shaders':
+          await prepareShaders()
+          break
+        case 'cancel-prepare':
+          await cancelPrepare()
+          break
         case 'reset-env':
           await resetEnv()
           break
@@ -678,12 +1017,22 @@ function wireEvents(): void {
     }
   })
 
-  app.addEventListener('change', event => {
+  app.addEventListener('dblclick', event => {
+    const el = event.target as HTMLElement | null
+    if (!el || !el.hasAttribute('data-tauri-drag-region')) return
+    void getCurrentWindow().toggleMaximize()
+  })
+
+  app.addEventListener('change', async event => {
     const targetEl = event.target
     if (!(targetEl instanceof HTMLInputElement || targetEl instanceof HTMLSelectElement)) return
     const value = targetEl instanceof HTMLInputElement && targetEl.type === 'checkbox'
       ? targetEl.checked
       : targetEl.value
+    if (targetEl.dataset.setting) {
+      await writeGameSetting(targetEl.dataset.setting, String(value))
+      return
+    }
     if (targetEl.dataset.launch) {
       changeSetting(targetEl.dataset.launch, value)
     } else if (targetEl.dataset.gtx) {
@@ -708,8 +1057,8 @@ async function start(): Promise<void> {
       },
       configPath: 'launcher-config.json',
       version: '0.1.0',
-      defaultCoreExe: 'vodka.exe.smooth2',
-      target: { path: 'vodka.exe.smooth2', exists: false, isDefault: true },
+      defaultCoreExe: 'vodka.exe',
+      target: { path: 'vodka.exe', exists: false, isDefault: true },
       runtime: { root: '', dataDir: '', cacheDir: '', shaderReplace: null, fsrDir: '', bindings: null },
       platform: 'windows',
       notice: bootError,
@@ -732,6 +1081,30 @@ async function start(): Promise<void> {
     running = event.payload.running
     processMessage = event.payload.message
     updateDynamic()
+  })
+  await listen<PrepareStatus>('gtx-prepare', event => {
+    const payload = event.payload
+    if (payload.running && !preparing) {
+      preparing = true
+      prepareStartedAt = Date.now()
+      prepareElapsedMs = 0
+      prepareDone = null
+      prepareTotal = null
+      startPrepareTimer()
+    }
+    if (!payload.running && preparing) {
+      if (prepareStartedAt != null) prepareElapsedMs = Date.now() - prepareStartedAt
+      prepareStartedAt = null
+      preparing = false
+      stopPrepareTimer()
+    }
+    prepareMessage = payload.message
+    if (payload.done != null) prepareDone = payload.done
+    if (payload.total != null) prepareTotal = payload.total
+    render()
+  })
+  window.addEventListener('focus', () => {
+    if (activeTab === 'graphics' && !gameSettingsLoading) void loadGameSettings(true)
   })
   render()
   if (config.gtx.checkOnStartup) void checkUpdates(false)

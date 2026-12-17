@@ -55,6 +55,28 @@ pub const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_UPSCALER_SCALE",
     "LARP_FRAME_GENERATION",
     "LARP_FRAME_GENERATOR",
+    // settings.ini / F10 options: never lock them with environment variables.
+    "LARP_RESOLUTION",
+    "LARP_DISPLAY_MODE",
+    "LARP_HDR",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_FRAME_RATE",
+    "LARP_SHARPENING",
+    "LARP_SHARPENER",
+    "LARP_RR",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_DEPTH_OF_FIELD",
+    "LARP_FIRST_PERSON",
+    "LARP_VIGNETTE",
+    "LARP_AIM_VIGNETTE",
+    "LARP_DARK_EDGES",
+    "LARP_HEAT_HAZE",
+    "LARP_DRAW_SCALE",
+    "LARP_CROWD_DENSITY",
+    "LARP_TRAFFIC_DENSITY",
+    "LARP_PANEL_SCALE",
+    "LARP_FRAME_WARP_MAX_DEG",
+    "LARP_REFLEX",
     // GTX 1080 Ti tuning toggles.
     "LARP_MESH_SCOPED_BARRIERS",
     "LARP_AMBIENT_PROBE_GRID",
@@ -79,6 +101,7 @@ pub fn gtx_env_pairs(env: &GtxEnv) -> Vec<(&'static str, String)> {
         ("LARP_SKIP_SHADOW_MESH", env.skip_shadow_mesh.clone()),
         ("LARP_TOPOLOGY_QUADS", env.topology_quads.clone()),
         ("LARP_ALIAS_SHARE", env.alias_share.clone()),
+        ("LARP_ASYNC_COMPUTE", env.async_compute.clone()),
     ]
 }
 
@@ -103,7 +126,8 @@ fn valid_value(var: &str, value: &str) -> bool {
         "LARP_MESH_SCOPED_BARRIERS"
         | "LARP_AMBIENT_FAST_RESOLVE"
         | "LARP_TOPOLOGY_QUADS"
-        | "LARP_ALIAS_SHARE" => value == "0" || value == "1",
+        | "LARP_ALIAS_SHARE"
+        | "LARP_ASYNC_COMPUTE" => value == "0" || value == "1",
         "LARP_AMBIENT_PROBE_GRID" => is_grid(value),
         "LARP_AMBIENT_AO_TAPS" => {
             value.bytes().all(|b| b.is_ascii_digit())
@@ -129,16 +153,6 @@ pub fn validate_env(env: &GtxEnv) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn upscaler_scale(mode: &str) -> Option<&'static str> {
-    match mode {
-        "quality" => Some("0.6666666666666666"),
-        "balanced" => Some("0.58"),
-        "performance" => Some("0.5"),
-        "ultra performance" => Some("0.3333333333333333"),
-        _ => None,
-    }
 }
 
 fn runtime_dir(root: &Path, game_dir: &Path, name: &str, marker: &str) -> PathBuf {
@@ -248,6 +262,111 @@ pub fn runtime_paths(config: &Config, exe: &Path, base: &Path) -> RuntimePaths {
     }
 }
 
+/// Parse comma-separated KEY=VALUE overrides from the Launch Command card.
+/// Empty segments are skipped and whitespace is trimmed.
+pub fn parse_overrides(raw: &str) -> Result<Vec<(String, String)>> {
+    let mut entries = Vec::new();
+    for segment in raw.split(',') {
+        let piece = segment.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = piece.split_once('=') else {
+            bail!("Launch Command: malformed entry {piece:?}. Use KEY=VALUE pairs separated by commas.");
+        };
+        let key = key.trim();
+        let value = value.trim();
+        let valid_key = !key.is_empty()
+            && key
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+            && key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if !valid_key {
+            bail!("Launch Command: malformed key {key:?} in {piece:?}. Use letters, digits and underscores.");
+        }
+        entries.push((key.to_owned(), value.to_owned()));
+    }
+    Ok(entries)
+}
+
+/// Apply the shared Play/Prepare environment to a child command. Active Launch
+/// Command overrides are applied last so they win over the toggles.
+fn apply_launch_env(command: &mut Command, config: &Config, paths: &RuntimePaths) -> Result<()> {
+    command.current_dir(&paths.root);
+    for (key, _) in std::env::vars_os() {
+        if is_managed_larp_env(&key.to_string_lossy().to_ascii_uppercase()) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("LARP_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env("LARP_GAME_DIR", &config.paths.game_dir)
+        .env("LARP_CACHE_DIR", &paths.cache_dir)
+        .env("LARP_DATA_DIR", &paths.data_dir)
+        .env("LARP_FSR_PATH", &paths.fsr_dir)
+        // Frame Generation stays Off for GTX 1080 Ti pacing stability.
+        .env("LARP_FRAME_GENERATION", "off")
+        // Ultrawide is hidden and unsupported on this profile.
+        .env("LARP_ULTRAWIDE", "0");
+    // Upscaler, render scale and resolution stay out of the child environment
+    // so settings.ini and the live F10 menu own them.
+    if paths.root.join("SDL3.dll").is_file() {
+        command.env("LARP_SDL_PATH", &paths.root);
+    }
+    if let Some(shader_replace) = &paths.shader_replace {
+        command.env("LARP_SHADER_REPLACE", shader_replace);
+    }
+    if let Some(bindings) = &paths.bindings {
+        command.env("LARP_MNK_BINDINGS", bindings);
+    }
+    // Enabled GTX toggles only. Unset toggles stay absent from the child env.
+    for (var, value) in gtx_env_pairs(&config.gtx.env) {
+        if value.is_empty() {
+            command.env_remove(var);
+        } else {
+            command.env(var, value);
+        }
+    }
+    // Launch Command overrides win over the toggles and defaults.
+    for (key, value) in parse_overrides(&config.gtx.launch_overrides)? {
+        command.env(key, value);
+    }
+    Ok(())
+}
+
+fn ensure_runtime_dirs(paths: &RuntimePaths) -> Result<()> {
+    fs::create_dir_all(&paths.data_dir)
+        .with_context(|| format!("Creating the data folder {}", paths.data_dir.display()))?;
+    fs::create_dir_all(paths.cache_dir.join("shaders"))
+        .with_context(|| format!("Creating the shader cache folder {}", paths.cache_dir.display()))?;
+    Ok(())
+}
+
+/// Build the child process command for Prepare Shaders. Pure: does not spawn anything.
+pub fn build_prepare_command(config: &Config, exe: &Path, base: &Path) -> Result<Command> {
+    config.validate()?;
+    ensure!(
+        !config.paths.game_dir.as_os_str().is_empty(),
+        "Choose the game folder containing {GAME_EXE}."
+    );
+    ensure!(
+        config.paths.game_dir.is_dir(),
+        "The game folder was not found: {}.",
+        config.paths.game_dir.display()
+    );
+    let paths = runtime_paths(config, exe, base);
+    ensure_runtime_dirs(&paths)?;
+    let mut command = Command::new(exe);
+    apply_launch_env(&mut command, config, &paths)?;
+    command
+        .arg("prepare-shaders")
+        .arg(&config.paths.game_dir)
+        .arg("--pipelines");
+    Ok(command)
+}
+
 /// Build the child process command for Play. Pure: does not spawn anything.
 pub fn build_play_command(config: &Config, exe: &Path, base: &Path) -> Result<Command> {
     config.validate()?;
@@ -260,20 +379,13 @@ pub fn build_play_command(config: &Config, exe: &Path, base: &Path) -> Result<Co
         game_exe.is_file(),
         "Select the folder containing {GAME_EXE}."
     );
-    let RuntimePaths {
-        root,
-        data_dir,
-        cache_dir,
-        shader_replace,
-        fsr_dir,
-        bindings,
-    } = runtime_paths(config, exe, base);
-    let Some(shader_replace) = shader_replace else {
+    let paths = runtime_paths(config, exe, base);
+    if paths.shader_replace.is_none() {
         bail!(
             "Shader replacements folder was not found next to {} or at the saved shader path.",
             exe.display()
         );
-    };
+    }
     let exe_root = exe
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -286,50 +398,10 @@ pub fn build_play_command(config: &Config, exe: &Path, base: &Path) -> Result<Co
         d3d12_core.display(),
         exe.display()
     );
-    fs::create_dir_all(&data_dir)
-        .with_context(|| format!("Creating the data folder {}", data_dir.display()))?;
-    fs::create_dir_all(cache_dir.join("shaders"))
-        .with_context(|| format!("Creating the shader cache folder {}", cache_dir.display()))?;
+    ensure_runtime_dirs(&paths)?;
 
     let mut command = Command::new(exe);
-    command.current_dir(&root);
-    for (key, _) in std::env::vars_os() {
-        if is_managed_larp_env(&key.to_string_lossy().to_ascii_uppercase()) {
-            command.env_remove(key);
-        }
-    }
-    command
-        .env("LARP_LOG", "info")
-        .env("NO_COLOR", "1")
-        .env("LARP_GAME_DIR", &config.paths.game_dir)
-        .env("LARP_CACHE_DIR", &cache_dir)
-        .env("LARP_DATA_DIR", &data_dir)
-        .env("LARP_FSR_PATH", &fsr_dir)
-        // Frame Generation stays Off for GTX 1080 Ti pacing stability.
-        .env("LARP_FRAME_GENERATION", "off")
-        // Ultrawide is hidden and unsupported on this profile.
-        .env("LARP_ULTRAWIDE", "0")
-        .env("LARP_UPSCALER", &config.gtx.upscaler);
-    if root.join("SDL3.dll").is_file() {
-        command.env("LARP_SDL_PATH", &root);
-    }
-    command.env("LARP_SHADER_REPLACE", &shader_replace);
-    if let Some(bindings) = bindings {
-        command.env("LARP_MNK_BINDINGS", bindings);
-    }
-    if config.gtx.upscaler != "off"
-        && let Some(scale) = upscaler_scale(&config.gtx.upscaler_mode)
-    {
-        command.env("LARP_UPSCALER_SCALE", scale);
-    }
-    // Enabled GTX toggles only. Unset toggles stay absent from the child env.
-    for (var, value) in gtx_env_pairs(&config.gtx.env) {
-        if value.is_empty() {
-            command.env_remove(var);
-        } else {
-            command.env(var, value);
-        }
-    }
+    apply_launch_env(&mut command, config, &paths)?;
 
     command
         .arg("run")
@@ -392,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn default_play_uses_smooth2_fsr_and_frame_generation_off() {
+    fn default_play_uses_vodka_exe_and_frame_generation_off() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let config = fixture(root);
@@ -412,7 +484,10 @@ mod tests {
             ]
         );
         assert_eq!(env_of(&command, "LARP_FRAME_GENERATION").as_deref(), Some("off"));
-        assert_eq!(env_of(&command, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        // Upscaler, scale and resolution are settings.ini/F10 options, not env locks.
+        assert_eq!(env_of(&command, "LARP_UPSCALER"), None);
+        assert_eq!(env_of(&command, "LARP_UPSCALER_SCALE"), None);
+        assert_eq!(env_of(&command, "LARP_RESOLUTION"), None);
         assert_eq!(env_of(&command, "LARP_ULTRAWIDE").as_deref(), Some("0"));
         assert_eq!(command.get_current_dir(), Some(root));
         assert_eq!(env_of(&command, "LARP_UPSCALER_SCALE"), None);
@@ -635,6 +710,7 @@ mod tests {
             skip_shadow_mesh: "far".into(),
             topology_quads: "1".into(),
             alias_share: "0".into(),
+            async_compute: "1".into(),
         };
         let exe = root.join(DEFAULT_CORE_EXE);
         let command = build_play_command(&config, &exe, root).unwrap();
@@ -646,6 +722,7 @@ mod tests {
             ("LARP_SKIP_SHADOW_MESH", "far"),
             ("LARP_TOPOLOGY_QUADS", "1"),
             ("LARP_ALIAS_SHARE", "0"),
+            ("LARP_ASYNC_COMPUTE", "1"),
         ] {
             assert_eq!(env_of(&command, key).as_deref(), Some(value), "{key}");
         }
@@ -659,27 +736,23 @@ mod tests {
     }
 
     #[test]
-    fn fsr_modes_map_to_numeric_scale_and_bad_env_is_rejected() {
+    fn upscaler_is_not_injected_and_bad_env_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let mut config = fixture(root);
         let exe = root.join(DEFAULT_CORE_EXE);
-        for (mode, expected) in [
-            ("quality", Some("0.6666666666666666")),
-            ("balanced", Some("0.58")),
-            ("performance", Some("0.5")),
-            ("ultra performance", Some("0.3333333333333333")),
-            ("auto", None),
-        ] {
+        for mode in ["quality", "balanced", "performance", "ultra performance", "auto"] {
             config.gtx.upscaler_mode = mode.into();
             let command = build_play_command(&config, &exe, root).unwrap();
-            assert_eq!(env_of(&command, "LARP_UPSCALER_SCALE").as_deref(), expected, "{mode}");
+            assert_eq!(env_of(&command, "LARP_UPSCALER_SCALE"), None, "{mode}");
+            assert_eq!(env_of(&command, "LARP_UPSCALER"), None, "{mode}");
         }
         config.gtx.upscaler = "off".into();
         config.gtx.upscaler_mode = "quality".into();
         let command = build_play_command(&config, &exe, root).unwrap();
-        assert_eq!(env_of(&command, "LARP_UPSCALER").as_deref(), Some("off"));
+        assert_eq!(env_of(&command, "LARP_UPSCALER"), None);
         assert_eq!(env_of(&command, "LARP_UPSCALER_SCALE"), None);
+        assert_eq!(env_of(&command, "LARP_RESOLUTION"), None);
 
         config.gtx.upscaler = "dlss".into();
         assert!(config.validate().is_err());
@@ -738,11 +811,74 @@ mod tests {
     }
 
     #[test]
+    fn launch_command_overrides_are_trimmed_parsed_and_win() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = fixture(root);
+        config.gtx.env.async_compute = "1".into();
+        config.gtx.launch_overrides = "  LARP_ALIAS_SHARE=0 ,, LARP_ASYNC_COMPUTE=0 , LARP_MY_TUNING = yes ".into();
+        let exe = root.join(DEFAULT_CORE_EXE);
+        let command = build_play_command(&config, &exe, root).unwrap();
+        assert_eq!(env_of(&command, "LARP_ALIAS_SHARE").as_deref(), Some("0"));
+        // Launch Command override wins over the Async Compute toggle.
+        assert_eq!(env_of(&command, "LARP_ASYNC_COMPUTE").as_deref(), Some("0"));
+        assert_eq!(env_of(&command, "LARP_MY_TUNING").as_deref(), Some("yes"));
+
+        // Malformed entries fail with a clear message.
+        config.gtx.launch_overrides = "LARP_OK=1, not a pair".into();
+        let error = build_play_command(&config, &exe, root).err().unwrap();
+        assert!(error.to_string().contains("malformed entry"), "{error}");
+        config.gtx.launch_overrides = "=1".into();
+        let error = build_play_command(&config, &exe, root).err().unwrap();
+        assert!(error.to_string().contains("malformed key"), "{error}");
+        assert!(parse_overrides("").is_ok_and(|entries| entries.is_empty()));
+    }
+
+    #[test]
+    fn prepare_shaders_uses_the_same_runtime_and_overrides_as_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = fixture(root);
+        config.gtx.env.async_compute = "1".into();
+        config.gtx.launch_overrides = "LARP_PROMOTE_BINDINGS=0".into();
+        let exe = root.join(DEFAULT_CORE_EXE);
+        let command = build_prepare_command(&config, &exe, root).unwrap();
+        assert_eq!(command.get_program(), exe.as_os_str());
+        assert_eq!(
+            args_of(&command),
+            vec![
+                "prepare-shaders".to_string(),
+                config.paths.game_dir.to_string_lossy().into_owned(),
+                "--pipelines".into(),
+            ]
+        );
+        assert_eq!(command.get_current_dir(), Some(root));
+        assert_eq!(
+            env_of(&command, "LARP_DATA_DIR").as_deref(),
+            Some(config.paths.data_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_of(&command, "LARP_CACHE_DIR").as_deref(),
+            Some(config.paths.cache_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_of(&command, "LARP_SHADER_REPLACE").as_deref(),
+            Some(root.join("shader-replace").to_string_lossy().as_ref())
+        );
+        assert_eq!(env_of(&command, "LARP_ASYNC_COMPUTE").as_deref(), Some("1"));
+        assert_eq!(env_of(&command, "LARP_PROMOTE_BINDINGS").as_deref(), Some("0"));
+        assert_eq!(env_of(&command, "LARP_FRAME_GENERATION").as_deref(), Some("off"));
+    }
+
+    #[test]
     fn managed_env_list_covers_old_and_new_larp_controls() {
         for key in [
             "LARP_ULTRAWIDE",
             "LARP_FRAME_GENERATION",
             "LARP_UPSCALER",
+            "LARP_UPSCALER_SCALE",
+            "LARP_RESOLUTION",
+            "LARP_HEAT_HAZE",
             "LARP_AMBIENT_PROBE_GRID",
             "LARP_ALIAS_SHARE",
         ] {

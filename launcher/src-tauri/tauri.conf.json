@@ -14,10 +14,12 @@
       {
         "label": "main",
         "title": "Vodka GTX",
-        "width": 940,
-        "height": 900,
-        "minWidth": 760,
-        "minHeight": 600,
+        "width": 1040,
+        "height": 600,
+        "minWidth": 920,
+        "minHeight": 540,
+        "center": true,
+        "decorations": false,
         "backgroundColor": "#0b0f0c"
       }
     ],

@@ -2,7 +2,7 @@
 name = "vodka-gtx-launcher"
 version = "0.1.0"
 edition = "2024"
-description = "Vodka GTX desktop launcher for vodka.exe.smooth2 on GTX 1080 Ti"
+description = "Vodka GTX desktop launcher for vodka.exe on GTX 1080 Ti"
 
 [workspace]
 
